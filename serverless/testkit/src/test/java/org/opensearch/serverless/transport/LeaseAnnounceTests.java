@@ -154,10 +154,10 @@ public class LeaseAnnounceTests extends OpenSearchTestCase {
             buildNewFakeTransportAddress(),
             org.opensearch.Version.CURRENT
         );
-        assertTrue("no handler for the action", LeaseAnnounce.answered(new org.opensearch.transport.ActionNotFoundTransportException("x")));
-        assertTrue("a refused signature", LeaseAnnounce.answered(new org.opensearch.OpenSearchSecurityException("refused")));
-        assertFalse("lost", LeaseAnnounce.answered(new java.io.IOException("lost")));
-        assertFalse("unreachable", LeaseAnnounce.answered(new org.opensearch.transport.ConnectTransportException(peer, "refused")));
-        assertFalse("too slow", LeaseAnnounce.answered(new org.opensearch.transport.ReceiveTimeoutTransportException(peer, "x", "late")));
+        assertTrue("no handler for the action", PeerFanout.answered(new org.opensearch.transport.ActionNotFoundTransportException("x")));
+        assertTrue("a refused signature", PeerFanout.answered(new org.opensearch.OpenSearchSecurityException("refused")));
+        assertFalse("lost", PeerFanout.answered(new java.io.IOException("lost")));
+        assertFalse("unreachable", PeerFanout.answered(new org.opensearch.transport.ConnectTransportException(peer, "refused")));
+        assertFalse("too slow", PeerFanout.answered(new org.opensearch.transport.ReceiveTimeoutTransportException(peer, "x", "late")));
     }
 }

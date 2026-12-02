@@ -89,34 +89,54 @@ public final class DescriptorRefresh {
      *
      * @param plane the metadata plane
      * @param force true to read now
+     * @return what was read, or null if nothing was
      */
-    void refreshClusterPlacement(org.opensearch.serverless.metadata.MetadataPlane plane, boolean force) {
+    org.opensearch.serverless.metadata.ClusterConfig.Value refreshClusterPlacement(
+        org.opensearch.serverless.metadata.MetadataPlane plane,
+        boolean force
+    ) {
         final long now = System.nanoTime();
         if (force == false
             && clusterSegmentPlacementRead
             && now - clusterSegmentPlacementReadAtNanos < SegmentPlacement.CLUSTER_REFRESH_NANOS) {
-            return;
+            return null;
         }
         try {
-            final org.opensearch.common.settings.Settings cluster = plane.clusterConfig().read().settings();
-            clusterSegmentPlacement = cluster.get(NodeSettings.SEGMENT_PLACEMENT_CLUSTER.getKey());
-            clusterBucketPolicy = cluster.get(org.opensearch.serverless.bucket.BucketSettings.CLUSTER_POLICY.getKey());
-            // The checkpoint age for log commits rides on the same read.
-            LogCommitCheckpoint.applyCluster(node, cluster);
-            final org.opensearch.serverless.usage.Guardrails guardrails = node.part(org.opensearch.serverless.usage.Guardrails.class);
-            if (guardrails != null) {
-                // The tenant levels a collector set, from the same read.
-                guardrails.applyCluster(cluster);
+            final org.opensearch.serverless.metadata.ClusterConfig.Value value = plane.clusterConfig().read();
+            synchronized (this) {
+                // A poll and a hint can read at once; the older of two reads must not be applied after the newer.
+                if (value.generation() < clusterGenerationApplied) {
+                    return null;
+                }
+                clusterGenerationApplied = value.generation();
+                applyCluster(value.settings(), now);
             }
-            // And whether writes are searched before they are published.
-            if (node.push() != null) {
-                node.push().applyCluster(cluster);
-            }
-            clusterSegmentPlacementReadAtNanos = now;
-            clusterSegmentPlacementRead = true;
+            return value;
         } catch (Exception e) {
             NodeContext.logger.debug("Keeping cached segment placement after a read failed (error_type={})", e.getClass().getSimpleName());
+            return null;
         }
+    }
+
+    /** The register generation last applied by a read here. */
+    private long clusterGenerationApplied = Long.MIN_VALUE;
+
+    private void applyCluster(org.opensearch.common.settings.Settings cluster, long now) {
+        clusterSegmentPlacement = cluster.get(NodeSettings.SEGMENT_PLACEMENT_CLUSTER.getKey());
+        clusterBucketPolicy = cluster.get(org.opensearch.serverless.bucket.BucketSettings.CLUSTER_POLICY.getKey());
+        // The checkpoint age for log commits rides on the same read.
+        LogCommitCheckpoint.applyCluster(node, cluster);
+        final org.opensearch.serverless.usage.Guardrails guardrails = node.part(org.opensearch.serverless.usage.Guardrails.class);
+        if (guardrails != null) {
+            // The tenant levels a collector set, from the same read.
+            guardrails.applyCluster(cluster);
+        }
+        // And whether writes are searched before they are published.
+        if (node.push() != null) {
+            node.push().applyCluster(cluster);
+        }
+        clusterSegmentPlacementReadAtNanos = now;
+        clusterSegmentPlacementRead = true;
     }
 
     /**

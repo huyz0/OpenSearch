@@ -98,6 +98,14 @@ public final class ServerlessNode extends NodeContext implements Closeable {
         org.opensearch.serverless.transport.CacheWarmCopy.of(this).registerHandlers();
         org.opensearch.serverless.transport.NewestCommits.of(this).registerHandlers();
         org.opensearch.serverless.transport.LeaseAnnounce.of(this).registerHandlers();
+        // A peer that changed the cluster settings says so, and this node reads them now rather than at its next poll.
+        org.opensearch.serverless.transport.MetaChangeHints.attachTo(this)
+            .register(org.opensearch.serverless.transport.MetaChangeHints.CLUSTER_SETTINGS, () -> {
+                final org.opensearch.serverless.metadata.MetadataPlane plane = metadataPlane();
+                if (plane != null) {
+                    readClusterSettingsNow(plane);
+                }
+            });
         router.commitPush().registerHandlers();
         router.tailPush().registerHandlers();
         router.tailOverlays().registerHandlers();

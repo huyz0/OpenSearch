@@ -363,4 +363,19 @@ public abstract class NodeContext extends NodeCore {
 
     // ---------------------------------------------------------------- shard fences and the local view
 
+    /**
+     * Reads the cluster settings register now and applies it, the core's and the plugins' alike: what the periodic reads
+     * do, brought forward when a peer says the settings changed. One read.
+     *
+     * @param plane the metadata plane
+     * @return whether the register was read
+     */
+    public boolean readClusterSettingsNow(org.opensearch.serverless.metadata.MetadataPlane plane) {
+        final org.opensearch.serverless.metadata.ClusterConfig.Value cluster = descriptorRefresh.refreshClusterPlacement(plane, true);
+        if (cluster == null) {
+            return false;
+        }
+        pluginClusterSettings().apply(cluster);
+        return true;
+    }
 }

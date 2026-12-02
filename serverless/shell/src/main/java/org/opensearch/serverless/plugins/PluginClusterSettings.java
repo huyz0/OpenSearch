@@ -132,6 +132,25 @@ public final class PluginClusterSettings {
         }
     }
 
+    /** The register generation last applied from a read, so an older read finishing late is not applied over it. */
+    private long generationApplied = Long.MIN_VALUE;
+
+    /**
+     * Applies the register's values for plugins' settings as read, unless a newer read was applied already: the poll and
+     * a peer's hint can read at once.
+     *
+     * @param read the register as read
+     */
+    public void apply(org.opensearch.serverless.metadata.ClusterConfig.Value read) {
+        synchronized (this) {
+            if (read.generation() < generationApplied) {
+                return;
+            }
+            generationApplied = read.generation();
+            apply(read.settings());
+        }
+    }
+
     private ClusterSettings clusterSettings() {
         return clusterService.getClusterSettings();
     }
@@ -154,7 +173,7 @@ public final class PluginClusterSettings {
 
     private void refresh(MetadataPlane plane) {
         try {
-            apply(plane.clusterConfig().read().settings());
+            apply(plane.clusterConfig().read());
         } catch (Exception e) {
             logger.debug("Using cached plugin cluster settings after a read failed (error_type={})", e.getClass().getSimpleName());
         }
