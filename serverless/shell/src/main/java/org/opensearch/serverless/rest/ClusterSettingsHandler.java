@@ -34,7 +34,8 @@ import java.util.function.Supplier;
  * for cluster-wide state this design does not have — routing tables, node lists, health computed across a
  * fleet — and a node-local answer to any of those would mislead. Settings are different: they are one
  * register, exactly like an index descriptor, and this node can answer for it the same honest way it
- * answers for an index. See {@link ClusterConfig} for what it does and does not validate.
+ * answers for an index. The shell's own keys are checked against its settings registry before anything is written
+ * ({@link #admit}); other keys are left to plugins' checks, and {@link ClusterConfig} stores what passes.
  *
  * <p><b>Only {@code persistent}.</b> A {@code transient} block that is not empty is refused rather than
  * silently dropped or silently applied as if it were persistent — the same discipline as everywhere else
@@ -225,6 +226,55 @@ public final class ClusterSettingsHandler extends BaseRestHandler {
         });
     }
 
+    /** The shell's settings this register is read for: each is applied when a node reads the register. */
+    static final java.util.List<org.opensearch.common.settings.Setting<?>> SERVED = java.util.List.of(
+        org.opensearch.serverless.node.NodeSettings.SEGMENT_PLACEMENT_CLUSTER,
+        org.opensearch.serverless.bucket.BucketSettings.CLUSTER_POLICY,
+        org.opensearch.serverless.node.WriteSettings.LOG_COMMITS_CHECKPOINT_MILLIS,
+        org.opensearch.serverless.usage.UsageSettings.TENANT_LEVELS,
+        org.opensearch.serverless.transport.ReaderPushSettings.TAIL_OVERLAY_CLUSTER,
+        org.opensearch.serverless.transport.ReaderPushSettings.REFRESH_VISIBILITY_CLUSTER
+    );
+
+    /**
+     * Holds the shell's own keys to the settings registry, as core's {@code ClusterSettings} holds every key: an
+     * {@code index.serverless.} key, or a {@code serverless.} key no setting defines, is unknown; a defined one the register
+     * is never read for is a node setting, which no update reaches. Keys outside the shell's prefixes are left to plugins'
+     * own checks, and so is a key a plugin declares. A key Rust nodes read from the shared register is kept. A removal is always
+     * allowed, unlike in the Rust port, so a key stored before this check can still be cleared.
+     */
+    private static void checkRegistry(org.opensearch.serverless.node.NodeContext serving, Map<String, Object> flat) {
+        for (Map.Entry<String, Object> entry : flat.entrySet()) {
+            final String key = entry.getKey();
+            final boolean index = key.startsWith(org.opensearch.serverless.settings.ServerlessSettings.INDEX_PREFIX);
+            if (entry.getValue() == null
+                || (index == false && key.startsWith(org.opensearch.serverless.settings.ServerlessSettings.NODE_PREFIX) == false)) {
+                continue;
+            }
+            if (org.opensearch.serverless.node.NodeSettings.READ_BY_RUST_NODES.contains(key)
+                || (serving != null && serving.pluginClusterSettings().declares(key))) {
+                continue;
+            }
+            final boolean defined = index == false
+                && org.opensearch.serverless.settings.ServerlessSettings.all().stream().anyMatch(setting -> setting.match(key));
+            if (defined == false) {
+                throw new org.opensearch.OpenSearchStatusException(
+                    "unknown setting ["
+                        + key
+                        + "] please check that any required plugins are installed, or check the breaking changes documentation for "
+                        + "removed settings",
+                    RestStatus.BAD_REQUEST
+                );
+            }
+            if (SERVED.stream().noneMatch(setting -> setting.match(key))) {
+                throw new org.opensearch.OpenSearchStatusException(
+                    "persistent setting [" + key + "], not dynamically updateable",
+                    RestStatus.BAD_REQUEST
+                );
+            }
+        }
+    }
+
     /**
      * Checks persistent settings the way {@code PUT /_cluster/settings} does, so settings written by another route (a
      * snapshot restore) are held to the same rules.
@@ -234,6 +284,7 @@ public final class ClusterSettingsHandler extends BaseRestHandler {
      * @throws org.opensearch.OpenSearchStatusException if a value is refused
      */
     public static void admit(org.opensearch.serverless.node.NodeContext serving, Map<String, Object> flat) {
+        checkRegistry(serving, flat);
         final Object bucketPolicy = flat.get(org.opensearch.serverless.bucket.BucketSettings.CLUSTER_POLICY.getKey());
         if (bucketPolicy != null) {
             try {

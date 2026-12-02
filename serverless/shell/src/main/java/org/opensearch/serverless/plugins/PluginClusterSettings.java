@@ -70,6 +70,21 @@ public final class PluginClusterSettings {
         return dynamic.isEmpty() == false;
     }
 
+    /**
+     * Whether a plugin declares a dynamic setting this key belongs to; such a key is the plugin's to check.
+     *
+     * @param key the dotted key
+     * @return true if a plugin's dynamic setting matches it
+     */
+    public boolean declares(String key) {
+        for (Setting<?> setting : dynamic) {
+            if (setting.match(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** The register's values for settings a plugin declares as dynamic. */
     Settings pluginPart(Settings cluster) {
         final Settings.Builder part = Settings.builder();
