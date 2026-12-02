@@ -245,12 +245,12 @@ public class ServerlessBulkTests extends OpenSearchTestCase {
     }
 
     /**
-     * {@code create} and {@code update} are refused per item rather than quietly treated as {@code index}.
+     * An item this system cannot serve is refused per item rather than quietly treated as {@code index}.
      *
-     * <p>Both mean something this system cannot do — fail-if-exists and a partial merge, each needing
-     * version-conditional writes. Accepting them as ordinary writes would be a request that succeeds and
-     * means something other than what it said, which is exactly what the allowlist's 501s exist to prevent. Refusing
-     * them per item rather than per request is what keeps the surrounding documents useful.
+     * <p>External versioning asks for a version model this system does not keep. Accepting it as an ordinary
+     * write would be a request that succeeds and means something other than what it said, which is exactly what
+     * the allowlist's 501s exist to prevent. Refusing it per item rather than per request is what keeps the
+     * surrounding documents useful.
      */
     public void testUnsupportedActionsAreRefusedPerItemAndTheRestOfTheBatchLands() throws Exception {
         final AtomicLong clock = new AtomicLong(1_000L);
@@ -263,9 +263,8 @@ public class ServerlessBulkTests extends OpenSearchTestCase {
             loop.want("alpha", 0);
             loop.tick(clock.get());
 
-            // "update" is still refused -- it is a partial merge, which has to read the current document
-            // before writing one, and this path applies a batch without reading it. "create" is no longer
-            // here: it is an ordinary index operation at MATCH_DELETED and works.
+            // "update" is served now, as the update API serves it: on a missing document it is that document's
+            // 404 and writes nothing. "create" is an ordinary index operation at MATCH_DELETED and works.
             final String body = indexLine("ok-1", 1)
                 + "{\"update\":{\"_id\":\"nope-2\"}}\n{\"doc\":{\"n\":9}}\n"
                 + "{\"index\":{\"_id\":\"nope-3\",\"_version\":7}}\n{\"msg\":\"bulk\",\"n\":9}\n"
@@ -275,6 +274,7 @@ public class ServerlessBulkTests extends OpenSearchTestCase {
             assertEquals("the request itself is fine; the items are not: " + response.body(), 200, response.status());
             assertTrue("the response must own up to the failures: " + response.body(), response.body().contains("\"errors\":true"));
             assertTrue("and say why: " + response.body(), response.body().contains("\"unsupported_action\""));
+            assertTrue("the update is served: " + response.body(), response.body().contains("\"document_missing_exception\""));
             assertEquals("an unsupported action must be refused, not reinterpreted as a write", 0, hits(node, "n", "9"));
             assertEquals("the supported items in the same batch must still land", 2, hits(node, "msg", "bulk"));
         }

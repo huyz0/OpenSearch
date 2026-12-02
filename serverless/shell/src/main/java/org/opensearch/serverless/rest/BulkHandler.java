@@ -578,6 +578,19 @@ public final class BulkHandler extends BaseRestHandler {
                     builder.field("type", item.errorType);
                     builder.field("reason", item.errorReason);
                     builder.endObject();
+                } else if ("noop".equals(item.result) && item.isUpdate()) {
+                    // An update that changed nothing: the document as read, and no shard written, as core answers it.
+                    builder.field("status", item.status.getStatus());
+                    builder.field("result", item.result);
+                    builder.field("_version", item.version);
+                    builder.field("_seq_no", item.seqNo);
+                    builder.field("_primary_term", item.primaryTerm);
+                    builder.startObject("_shards");
+                    builder.field("total", 0);
+                    builder.field("successful", 0);
+                    builder.field("failed", 0);
+                    builder.endObject();
+                    builder.field("_node", item.nodeId);
                 } else if ("noop".equals(item.result)) {
                     // Dropped by its pipeline: nothing was written, so there is no sequence identity to
                     // report, the same as core's answer for a dropped document.

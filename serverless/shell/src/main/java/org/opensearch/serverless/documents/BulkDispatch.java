@@ -107,10 +107,10 @@ public final class BulkDispatch {
             // Resolved here rather than in shape(), because this is where the index actually written to is
             // known: index.default_pipeline belongs to the backing index a data stream write lands on, not
             // to the name the caller used.
-            item.pipelines = org.opensearch.serverless.ingest.IngestPipelines.pipelinesFor(
-                item.pipeline,
-                target.get().index().extraSettings()
-            );
+            // An update runs no pipeline here: the update API it is served through decides what it writes.
+            item.pipelines = item.isUpdate()
+                ? List.of()
+                : org.opensearch.serverless.ingest.IngestPipelines.pipelinesFor(item.pipeline, target.get().index().extraSettings());
         }
     }
 
@@ -179,6 +179,33 @@ public final class BulkDispatch {
     public static final String THROTTLED = "throttled";
 
     public boolean dispatch(NodeContext serving, List<BulkItem> items, boolean refresh) throws IOException {
+        boolean refreshed = refresh;
+        // One round unless an update follows another item of its document: it reads what that item wrote.
+        final java.util.Set<String> deferred = new java.util.HashSet<>();
+        for (List<BulkItem> round : BulkUpdates.rounds(items)) {
+            // A document whose earlier item was refused for back-pressure is sent again whole, in order.
+            List<BulkItem> pass = BulkUpdates.deferring(round, deferred);
+            while (pass.isEmpty() == false) {
+                BulkUpdates.plan(serving, plane.get(), pass);
+                if (writeGroups(serving, pass, refresh) == false) {
+                    refreshed = false;
+                }
+                BulkUpdates.throttled(pass, deferred);
+                pass = BulkUpdates.retries(pass);
+            }
+        }
+        // A group whose task died before recording anything would leave its items with no outcome at all,
+        // which would serialize as a success with no result. Say so instead.
+        for (BulkItem item : items) {
+            if (item.failed() == false && item.status == null) {
+                item.fail(RestStatus.INTERNAL_SERVER_ERROR, "no_outcome", "the writer returned no outcome for this operation");
+            }
+        }
+        return refreshed;
+    }
+
+    /** Writes each shard's group of {@code items} once, all groups at the same time; false if a refresh was not seen. */
+    private boolean writeGroups(NodeContext serving, List<BulkItem> items, boolean refresh) throws IOException {
         final Map<String, List<BulkItem>> groups = new LinkedHashMap<>();
         for (BulkItem item : items) {
             if (item.failed() == false && item.status == null) {
@@ -186,7 +213,7 @@ public final class BulkDispatch {
             }
         }
         final List<java.util.concurrent.Callable<Void>> tasks = new ArrayList<>(groups.size());
-        final java.util.concurrent.atomic.AtomicBoolean refreshed = new java.util.concurrent.atomic.AtomicBoolean(refresh);
+        final java.util.concurrent.atomic.AtomicBoolean refreshed = new java.util.concurrent.atomic.AtomicBoolean(true);
         for (List<BulkItem> group : groups.values()) {
             tasks.add(() -> {
                 if (applyGroup(serving, group, refresh) == false) {
@@ -200,13 +227,6 @@ public final class BulkDispatch {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("interrupted while writing a batch", e);
-        }
-        // A group whose task died before recording anything would leave its items with no outcome at all,
-        // which would serialize as a success with no result. Say so instead.
-        for (BulkItem item : items) {
-            if (item.failed() == false && item.status == null) {
-                item.fail(RestStatus.INTERNAL_SERVER_ERROR, "no_outcome", "the writer returned no outcome for this operation");
-            }
         }
         return refreshed.get();
     }

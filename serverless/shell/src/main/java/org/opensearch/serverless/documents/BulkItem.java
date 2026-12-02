@@ -34,6 +34,16 @@ public final class BulkItem {
     public long primaryTerm = org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_PRIMARY_TERM;
     public long version = org.opensearch.common.lucene.uid.Versions.NOT_FOUND;
     public boolean requireAbsent;
+    /** How many times an update item retries a lost condition between its read and its write; see BulkUpdates. */
+    int retryOnConflict;
+    /** An update's own operation and condition, kept while the item carries the write its update decided. */
+    WalRecord update;
+    long updateIfSeqNo = org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
+    long updateIfPrimaryTerm = 0L;
+    /** Whether an update item carries the write its update decided, conditional on the read it was decided on. */
+    boolean planned;
+    /** How many times an update item was read and written again after a lost condition. */
+    int retriesSpent;
     long ifSeqNo = org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
     long ifPrimaryTerm = 0L;
     /** Whether what this item writes is pushed to its shard's search nodes, or left to the shard's next commit. */
@@ -43,6 +53,11 @@ public final class BulkItem {
         this.action = action;
         this.index = index;
         this.operation = operation;
+    }
+
+    /** Whether this is an update: a read of the current document and a write of the merge. */
+    public boolean isUpdate() {
+        return "update".equals(action);
     }
 
     public boolean failed() {
@@ -56,6 +71,12 @@ public final class BulkItem {
         this.status = status;
         this.errorType = type;
         this.errorReason = reason;
+    }
+
+    /** Lets go of what the item writes once it is answered: the outcome stays for the response, the source does not. */
+    public void dropSource() {
+        operation = operation.withSource("");
+        update = null;
     }
 
     /** Forgets a refusal that applied nothing, so the operation can be sent again. */
