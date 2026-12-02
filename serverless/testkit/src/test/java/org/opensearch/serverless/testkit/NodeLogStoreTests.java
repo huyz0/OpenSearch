@@ -161,6 +161,18 @@ public class NodeLogStoreTests extends OpenSearchTestCase {
     }
 
     /** Writer blobs in slots {@code [0, blobs)} of epoch 1, and another successor's fences at {@code fences}. */
+    /**
+     * A fence left below the landed hint, in a slot whose writer blob was deleted once published, is not shared: the
+     * writer has passed it, so the new fence goes at the first free slot from the hint, where the writer must stop.
+     */
+    public void testAFenceInTheDeletedSlotsBelowTheHintIsNotShared() throws Exception {
+        try (CountingBlobStore store = new CountingBlobStore(new FsBlobStore(8192, createTempDir(), false))) {
+            final NodeLogStore log = laidOut(store, 0, 0L);
+            assertEquals(1L, log.fence(1L, 1L, "node-3", 9L));
+            assertTrue(log.readEntry(1L, 1L).orElseThrow() instanceof NodeLogBlob.Fence);
+        }
+    }
+
     private static NodeLogStore laidOut(CountingBlobStore store, int blobs, long... fences) throws Exception {
         final NodeLogStore log = new NodeLogStore(store, BlobPath.cleanPath(), "node-1");
         for (long ordinal = 0; ordinal < blobs; ordinal++) {
