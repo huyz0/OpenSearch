@@ -110,8 +110,11 @@ public class ServerlessAdminTruthTests extends OpenSearchTestCase {
             assertTrue("still two writers with the view open: " + after.body(), after.body().contains("\"writers\":2"));
             assertTrue("the view counted apart: " + after.body(), after.body().contains("\"frozen_views\":2"));
             assertTrue("and no live reader invented: " + after.body(), after.body().contains("\"readers\":0"));
-            assertTrue("each held shard is listed with its kind: " + after.body(), after.body().contains("\"kind\":\"frozen_view\""));
-            assertTrue(after.body(), after.body().contains("\"kind\":\"writer\""));
+            // Shard detail is opt-in, so the default stats stay bounded.
+            final Response detail = send(node, "GET", "/_serverless/stats?include_shards=true", null);
+            assertEquals(detail.body(), 200, detail.status());
+            assertTrue("each held shard is listed with its kind: " + detail.body(), detail.body().contains("\"kind\":\"frozen_view\""));
+            assertTrue(detail.body(), detail.body().contains("\"kind\":\"writer\""));
         }
     }
 
