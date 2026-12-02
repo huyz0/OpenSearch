@@ -53,9 +53,19 @@ public final class BulkNative {
         final Map<DocWriteRequest<?>, BulkItem> rejected = new java.util.IdentityHashMap<>();
         for (BulkItem item : items) {
             final DocWriteRequest<?> write;
-            if ("update".equals(item.action)) {
-                // Update is explicitly refused by this surface; it must still have the correct native type.
-                write = new UpdateRequest(item.index, item.operation.id());
+            if (item.isUpdate()) {
+                // The update API's own request, so a filter sees the doc, script and upsert it carries. A body that does
+                // not parse is the item's failure, as it is without filters.
+                UpdateRequest update;
+                try {
+                    update = item.failed()
+                        ? new UpdateRequest(item.index, item.operation.id())
+                        : BulkUpdates.request(item, refreshPolicy != WriteRequest.RefreshPolicy.NONE);
+                } catch (Exception e) {
+                    BulkUpdates.fail(item, e, null);
+                    update = new UpdateRequest(item.index, item.operation.id());
+                }
+                write = update;
             } else if (item.operation.isDeletion()) {
                 final var delete = new DeleteRequest(item.index, item.operation.id()).routing(item.operation.routing());
                 if (item.ifSeqNo >= 0L && item.ifPrimaryTerm > 0L) {
@@ -96,6 +106,11 @@ public final class BulkNative {
             action.ifPrimaryTerm = write.ifPrimaryTerm();
             action.routing = write.routing();
             action.requireAlias = write.isRequireAlias();
+            if (write instanceof UpdateRequest update) {
+                // The body as the filter left it, read back by the same parser the update API uses.
+                action.source = org.opensearch.core.common.Strings.toString(org.opensearch.core.xcontent.MediaTypeRegistry.JSON, update);
+                action.retryOnConflict = update.retryOnConflict();
+            }
             if (write instanceof IndexRequest index) {
                 action.source = index.source() == null
                     ? ""
@@ -147,7 +162,16 @@ public final class BulkNative {
             } else {
                 final var shardId = new ShardId(index, item.writtenUuid, item.shard);
                 final DocWriteResponse response;
-                if ("noop".equals(item.result)) {
+                if (item.isUpdate()) {
+                    response = new UpdateResponse(
+                        shardId,
+                        item.operation.id(),
+                        item.seqNo,
+                        item.primaryTerm,
+                        item.version,
+                        DocWriteResponse.Result.valueOf(item.result.toUpperCase(java.util.Locale.ROOT))
+                    );
+                } else if ("noop".equals(item.result)) {
                     // Core uses UpdateResponse for an ingest drop even when the input operation is index/create.
                     response = new UpdateResponse(
                         shardId,

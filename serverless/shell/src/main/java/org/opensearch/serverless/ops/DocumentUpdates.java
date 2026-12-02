@@ -134,73 +134,108 @@ final class DocumentUpdates {
      * @throws IOException if placement, reading or writing fails
      */
     public UpdateOutcome update(org.opensearch.action.update.UpdateRequest request) throws IOException {
-        return operations.gated(org.opensearch.action.update.UpdateAction.NAME, request, admitted -> {
-            final var selected = (org.opensearch.action.update.UpdateRequest) admitted;
-            final var invalid = selected.validate();
-            if (invalid != null) {
-                throw invalid;
-            }
-            if (selected.retryOnConflict() < 0) {
-                throw new IllegalArgumentException("retry_on_conflict must be non negative");
-            }
-            if (selected.scriptedUpsert() && selected.script() == null) {
-                throw new IllegalArgumentException("scripted_upsert was given without a script");
-            }
-            if (selected.isRequireAlias() || selected.waitForActiveShards().validate(0) == false) {
-                throw new org.opensearch.OpenSearchStatusException(
-                    "require_alias and active-shard counts above one are not supported on updates",
-                    org.opensearch.core.rest.RestStatus.NOT_IMPLEMENTED
-                );
-            }
-            if ((selected.doc() != null && selected.doc().extraFieldValues().isEmpty() == false)
-                || (selected.upsertRequest() != null && selected.upsertRequest().extraFieldValues().isEmpty() == false)) {
-                throw new org.opensearch.OpenSearchStatusException(
-                    "extra field values are not supported on updates",
-                    org.opensearch.core.rest.RestStatus.NOT_IMPLEMENTED
-                );
-            }
-            final java.util.Map<String, Object> doc = selected.doc() == null ? null : selected.doc().sourceAsMap();
-            final java.util.Map<String, Object> upsert = selected.upsertRequest() == null ? null : selected.upsertRequest().sourceAsMap();
-            final boolean refresh = selected.getRefreshPolicy() != org.opensearch.action.support.WriteRequest.RefreshPolicy.NONE;
-            final long attempts = 1L + selected.retryOnConflict();
-            for (long attempt = 0L;; attempt++) {
-                try {
-                    return withFetchedSource(
-                        selected,
-                        executeAcceptedUpdate(
-                            selected.index(),
-                            selected.id(),
-                            selected.routing(),
-                            doc,
-                            upsert,
-                            selected.docAsUpsert(),
-                            selected.detectNoop(),
-                            refresh,
-                            selected.ifSeqNo(),
-                            selected.ifPrimaryTerm(),
-                            selected.script(),
-                            selected.scriptedUpsert()
-                        )
-                    );
-                } catch (org.opensearch.index.engine.VersionConflictEngineException e) {
-                    if (attempt >= attempts - 1L) {
-                        throw e;
-                    }
+        return operations.gated(
+            org.opensearch.action.update.UpdateAction.NAME,
+            request,
+            admitted -> admitted((org.opensearch.action.update.UpdateRequest) admitted),
+            new org.opensearch.serverless.action.ActionGate.ResponseView<UpdateOutcome>() {
+                @Override
+                public org.opensearch.core.action.ActionResponse show(UpdateOutcome result) {
+                    return result.response();
+                }
+
+                @Override
+                public UpdateOutcome read(org.opensearch.core.action.ActionResponse response, UpdateOutcome original) {
+                    return original != null && response == original.response()
+                        ? original
+                        : new UpdateOutcome((org.opensearch.action.update.UpdateResponse) response, null);
                 }
             }
-        }, new org.opensearch.serverless.action.ActionGate.ResponseView<UpdateOutcome>() {
-            @Override
-            public org.opensearch.core.action.ActionResponse show(UpdateOutcome result) {
-                return result.response();
-            }
+        );
+    }
 
-            @Override
-            public UpdateOutcome read(org.opensearch.core.action.ActionResponse response, UpdateOutcome original) {
-                return original != null && response == original.response()
-                    ? original
-                    : new UpdateOutcome((org.opensearch.action.update.UpdateResponse) response, null);
+    /**
+     * Decides an update a gate has admitted already, without writing it: an item of a {@code _bulk} batch, which
+     * filters saw once, under the bulk action, as core's bulk shows its items, and which is written with its batch.
+     *
+     * @param selected the update
+     * @return what it writes
+     * @throws Exception if the request is invalid, the condition it carries does not hold, or the read fails
+     */
+    public UpdateDecision decideInBatch(org.opensearch.action.update.UpdateRequest selected) throws Exception {
+        validate(selected);
+        return decide(
+            selected.index(),
+            selected.id(),
+            selected.routing(),
+            selected.doc() == null ? null : selected.doc().sourceAsMap(),
+            selected.upsertRequest() == null ? null : selected.upsertRequest().sourceAsMap(),
+            selected.docAsUpsert(),
+            selected.detectNoop(),
+            selected.ifSeqNo(),
+            selected.ifPrimaryTerm(),
+            selected.script(),
+            selected.scriptedUpsert()
+        );
+    }
+
+    private static void validate(org.opensearch.action.update.UpdateRequest selected) {
+        final var invalid = selected.validate();
+        if (invalid != null) {
+            throw invalid;
+        }
+        if (selected.retryOnConflict() < 0) {
+            throw new IllegalArgumentException("retry_on_conflict must be non negative");
+        }
+        if (selected.scriptedUpsert() && selected.script() == null) {
+            throw new IllegalArgumentException("scripted_upsert was given without a script");
+        }
+        if (selected.isRequireAlias() || selected.waitForActiveShards().validate(0) == false) {
+            throw new org.opensearch.OpenSearchStatusException(
+                "require_alias and active-shard counts above one are not supported on updates",
+                org.opensearch.core.rest.RestStatus.NOT_IMPLEMENTED
+            );
+        }
+        if ((selected.doc() != null && selected.doc().extraFieldValues().isEmpty() == false)
+            || (selected.upsertRequest() != null && selected.upsertRequest().extraFieldValues().isEmpty() == false)) {
+            throw new org.opensearch.OpenSearchStatusException(
+                "extra field values are not supported on updates",
+                org.opensearch.core.rest.RestStatus.NOT_IMPLEMENTED
+            );
+        }
+    }
+
+    private UpdateOutcome admitted(org.opensearch.action.update.UpdateRequest selected) throws Exception {
+        validate(selected);
+        final java.util.Map<String, Object> doc = selected.doc() == null ? null : selected.doc().sourceAsMap();
+        final java.util.Map<String, Object> upsert = selected.upsertRequest() == null ? null : selected.upsertRequest().sourceAsMap();
+        final boolean refresh = selected.getRefreshPolicy() != org.opensearch.action.support.WriteRequest.RefreshPolicy.NONE;
+        final long attempts = 1L + selected.retryOnConflict();
+        for (long attempt = 0L;; attempt++) {
+            try {
+                return withFetchedSource(
+                    selected,
+                    executeAcceptedUpdate(
+                        selected.index(),
+                        selected.id(),
+                        selected.routing(),
+                        doc,
+                        upsert,
+                        selected.docAsUpsert(),
+                        selected.detectNoop(),
+                        refresh,
+                        selected.ifSeqNo(),
+                        selected.ifPrimaryTerm(),
+                        selected.script(),
+                        selected.scriptedUpsert()
+                    )
+                );
+            } catch (org.opensearch.index.engine.VersionConflictEngineException e) {
+                if (attempt >= attempts - 1L) {
+                    throw e;
+                }
             }
-        });
+        }
     }
 
     /**
@@ -250,6 +285,73 @@ final class DocumentUpdates {
         boolean docAsUpsert,
         boolean detectNoop,
         boolean refresh,
+        long ifSeqNo,
+        long ifPrimaryTerm,
+        org.opensearch.script.Script script,
+        boolean scriptedUpsert
+    ) throws IOException {
+        final UpdateDecision decided = decide(
+            index,
+            id,
+            customRouting,
+            doc,
+            upsert,
+            docAsUpsert,
+            detectNoop,
+            ifSeqNo,
+            ifPrimaryTerm,
+            script,
+            scriptedUpsert
+        );
+        final Read current = decided.read();
+        final Document existing = current.document();
+        if (decided.writes() == false) {
+            return new UpdateOutcome(
+                "noop",
+                current.servedBy(),
+                existing.seqNo(),
+                existing.primaryTerm(),
+                existing.version(),
+                current.shardId(),
+                id,
+                refresh
+            );
+        }
+        final DocumentWrites.Written written = operations.writes.written(
+            index,
+            id,
+            customRouting,
+            decided.deletion() ? "" : decided.source(),
+            refresh,
+            decided.deletion(),
+            decided.ifSeqNo(),
+            decided.ifPrimaryTerm(),
+            decided.requireAbsent()
+        );
+        return new UpdateOutcome(
+            decided.result(),
+            written.servedBy(),
+            written.outcome().seqNo(),
+            written.outcome().primaryTerm(),
+            written.outcome().version(),
+            written.shardId,
+            id,
+            refresh
+        );
+    }
+
+    /**
+     * Reads the document an update addresses and decides what it writes: nothing, or one write conditional on what
+     * was read. Shared by the update API, which writes it at once, and {@code _bulk}, which writes it with its batch.
+     */
+    UpdateDecision decide(
+        String index,
+        String id,
+        String customRouting,
+        java.util.Map<String, Object> doc,
+        java.util.Map<String, Object> upsert,
+        boolean docAsUpsert,
+        boolean detectNoop,
         long ifSeqNo,
         long ifPrimaryTerm,
         org.opensearch.script.Script script,
@@ -341,70 +443,23 @@ final class DocumentUpdates {
         }
 
         if ("noop".equals(operation) || "none".equals(operation)) {
-            return new UpdateOutcome(
-                "noop",
-                current.servedBy(),
-                existing.seqNo(),
-                existing.primaryTerm(),
-                existing.version(),
-                current.shardId(),
-                id,
-                refresh
-            );
+            return UpdateDecision.noop(current);
         }
         if ("delete".equals(operation)) {
             if (existing.found() == false) {
                 // A scripted upsert cannot delete a document another writer created after this read.
-                return new UpdateOutcome(
-                    "noop",
-                    current.servedBy(),
-                    existing.seqNo(),
-                    existing.primaryTerm(),
-                    existing.version(),
-                    current.shardId(),
-                    id,
-                    refresh
-                );
+                return UpdateDecision.noop(current);
             }
             // The script decided against the document we read. Deleting unconditionally here
             // removed a newer concurrent write; use the same compare-and-swap as an indexed update.
-            final DocumentWrites.Written removed = operations.writes.written(
-                index,
-                id,
-                customRouting,
-                "",
-                refresh,
-                true,
-                existing.seqNo(),
-                existing.primaryTerm(),
-                false
-            );
-            return new UpdateOutcome(
-                "deleted",
-                removed.servedBy(),
-                removed.outcome().seqNo(),
-                removed.outcome().primaryTerm(),
-                removed.outcome().version(),
-                removed.shardId,
-                id,
-                refresh
-            );
+            return new UpdateDecision("deleted", current, null, true, existing.seqNo(), existing.primaryTerm(), false);
         }
 
         if ("noop".equals(result)) {
             // Nothing written, so the document keeps the identity the read just observed. Reporting
             // that identity rather than an unassigned one is what lets a caller chain a conditional
             // write after a noop without having to re-read.
-            return new UpdateOutcome(
-                result,
-                current.servedBy(),
-                existing.seqNo(),
-                existing.primaryTerm(),
-                existing.version(),
-                current.shardId(),
-                id,
-                refresh
-            );
+            return UpdateDecision.noop(current);
         }
         final String mergedJson;
         try (var builder = org.opensearch.common.xcontent.XContentFactory.jsonBuilder()) {
@@ -417,26 +472,14 @@ final class DocumentUpdates {
         // retry_on_conflict loop could never fire. A missing document is written as a
         // create, so two concurrent upserts cannot both "create".
         final boolean unconditional = ifSeqNo == org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
-        final DocumentWrites.Written written = operations.writes.written(
-            index,
-            id,
-            customRouting,
+        return new UpdateDecision(
+            result,
+            current,
             mergedJson,
-            refresh,
             false,
             unconditional && existing.found() ? existing.seqNo() : ifSeqNo,
             unconditional && existing.found() ? existing.primaryTerm() : ifPrimaryTerm,
             unconditional && existing.found() == false
-        );
-        return new UpdateOutcome(
-            result,
-            written.servedBy(),
-            written.outcome().seqNo(),
-            written.outcome().primaryTerm(),
-            written.outcome().version(),
-            written.shardId,
-            id,
-            refresh
         );
     }
 }

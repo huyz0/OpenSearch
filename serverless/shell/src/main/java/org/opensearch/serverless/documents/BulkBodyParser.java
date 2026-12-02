@@ -290,7 +290,8 @@ public final class BulkBodyParser {
                     field = parser.currentName();
                 } else if (token == XContentParser.Token.START_OBJECT || token == XContentParser.Token.START_ARRAY) {
                     if ("update".equals(action.name) && "_source".equals(field)) {
-                        // A valid update-only option; the action itself is refused per item below.
+                        // A valid update-only option, refused per item: the written document is not carried back.
+                        action.wantsSource = true;
                         parser.skipChildren();
                     } else {
                         throw new BadRequest("line " + lineNumber + ": expected a scalar value for [" + field + "]");
@@ -321,8 +322,11 @@ public final class BulkBodyParser {
                         action.ifSeqNo = parser.longValue();
                     } else if ("if_primary_term".equals(field)) {
                         action.ifPrimaryTerm = parser.longValue();
-                    } else if ("update".equals(action.name) && ("retry_on_conflict".equals(field) || "_source".equals(field))) {
-                        // Consumed only for the unsupported update action.
+                    } else if ("update".equals(action.name) && "retry_on_conflict".equals(field)) {
+                        action.retryOnConflict = parser.intValue();
+                    } else if ("update".equals(action.name) && "_source".equals(field)) {
+                        // true, or the fields to return as a string: either asks for the source back. false asks nothing.
+                        action.wantsSource = token != XContentParser.Token.VALUE_BOOLEAN || parser.booleanValue();
                     } else {
                         throw new BadRequest("line " + lineNumber + ": unknown action metadata [" + field + "]");
                     }
@@ -343,7 +347,6 @@ public final class BulkBodyParser {
     static final class Action {
         final String name;
         final boolean needsSource;
-        final boolean supported;
         String index;
         String id;
         String source;
@@ -355,15 +358,12 @@ public final class BulkBodyParser {
         boolean requireAlias;
         long ifSeqNo = org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
         long ifPrimaryTerm = 0L;
+        int retryOnConflict;
+        boolean wantsSource;
 
         Action(String name, String defaultIndex) {
             this.name = name;
             this.index = defaultIndex;
-            // "create" is an ordinary index operation at MATCH_DELETED -- the engine compares against its
-            // own live version map, so it needs no machinery this system lacks. "update" is a partial
-            // merge, which needs the current document read back before anything is written; the batch path
-            // applies without reading, so it stays refused rather than approximated.
-            this.supported = "index".equals(name) || "delete".equals(name) || "create".equals(name);
             this.needsSource = "index".equals(name) || "create".equals(name) || "update".equals(name);
         }
 
@@ -381,7 +381,8 @@ public final class BulkBodyParser {
             item.ifSeqNo = ifSeqNo;
             item.ifPrimaryTerm = ifPrimaryTerm;
             item.pipeline = pipeline;
-            if (("delete".equals(name) && (id == null || id.isEmpty())) || (id != null && id.isEmpty())) {
+            item.retryOnConflict = retryOnConflict;
+            if ((("delete".equals(name) || "update".equals(name)) && (id == null || id.isEmpty())) || (id != null && id.isEmpty())) {
                 item.fail(RestStatus.BAD_REQUEST, "missing_id", "this operation requires a nonempty document id");
             } else if (opType != null && "index".equals(name) == false) {
                 item.fail(RestStatus.BAD_REQUEST, "bad_request", "op_type is an option of the index action");
@@ -393,16 +394,14 @@ public final class BulkBodyParser {
                     "unsupported_action",
                     "require_alias is not supported: writes here name an index, and an alias resolves on read"
                 );
-            } else if (supported == false) {
+            } else if (wantsSource) {
                 item.fail(
                     RestStatus.NOT_IMPLEMENTED,
                     "unsupported_action",
-                    "'"
-                        + name
-                        + "' is not supported in a batch: it is a partial merge, which has to read the current "
-                        + "document before it can write one, and this path applies a batch without reading it. "
-                        + "Use POST /{index}/_update/{id}, which does."
+                    "_source on an update is not supported: the written document is not returned. GET /{index}/_doc/{id} reads it back"
                 );
+            } else if (retryOnConflict < 0) {
+                item.fail(RestStatus.BAD_REQUEST, "illegal_argument_exception", "retry_on_conflict must be non negative");
             } else if (conditional != null) {
                 item.fail(
                     RestStatus.NOT_IMPLEMENTED,

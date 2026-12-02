@@ -661,4 +661,15 @@ public final class ShardOperations {
         return updates.update(request);
     }
 
+    /**
+     * Decides an update without writing it, as an item of a {@code _bulk} batch that was gated under the bulk action
+     * and writes what the update decided with its other items.
+     * @param request the update
+     * @return what it writes
+     * @throws Exception if the request is invalid, its condition does not hold, or the read fails
+     */
+    public UpdateDecision decideInBatch(org.opensearch.action.update.UpdateRequest request) throws Exception {
+        return updates.decideInBatch(request);
+    }
+
 }

@@ -297,11 +297,11 @@ public class ServerlessClientCompatibilityTests extends OpenSearchTestCase {
     }
 
     /**
-     * The two things {@code _bulk} still refuses say what is actually true of them.
+     * What {@code _bulk} still refuses says what is actually true of it, and {@code update} is no longer refused.
      *
-     * <p>{@code update} is a partial merge, which has to read the current document before it can write one;
-     * the batch path applies without reading. External versioning asks for a version model this system does
-     * not keep, which is the same refusal the single-document path makes.
+     * <p>{@code update} is served as the update API serves it: an update of a missing document is that
+     * document's 404, not a refusal of the action. External versioning asks for a version model this system
+     * does not keep, which is the same refusal the single-document path makes.
      */
     public void testWhatBulkStillRefusesSaysWhy() throws Exception {
         final AtomicLong clock = new AtomicLong(1_000L);
@@ -313,9 +313,8 @@ public class ServerlessClientCompatibilityTests extends OpenSearchTestCase {
             loop.tick(clock.get());
 
             final Answer update = call("POST", "/_bulk", "{\"update\":{\"_index\":\"alpha\",\"_id\":\"u1\"}}\n{\"doc\":{\"msg\":\"x\"}}\n");
-            assertTrue("the refusal must name the real obstacle: " + update.body(), update.has("has to read the current"));
-            assertFalse("and must not repeat the claim that went false: " + update.body(), update.has("does not have"));
-            assertTrue("and must point at what does work: " + update.body(), update.has("_update/{id}"));
+            assertTrue("an update is served, not refused: " + update.body(), update.has("document_missing_exception"));
+            assertFalse("and is no longer called unsupported: " + update.body(), update.has("unsupported_action"));
 
             final Answer external = call(
                 "POST",

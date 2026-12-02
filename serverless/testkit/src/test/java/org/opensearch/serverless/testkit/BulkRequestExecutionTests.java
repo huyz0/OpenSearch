@@ -259,7 +259,7 @@ public class BulkRequestExecutionTests extends OpenSearchTestCase {
             );
             assertEquals(answer.body(), 200, answer.statusCode());
             assertTrue(answer.body(), answer.body().contains("\"update\":{\"_index\":\"original\""));
-            assertTrue(answer.body(), answer.body().contains("\"status\":501"));
+            assertTrue("an update of a missing document is its 404: " + answer.body(), answer.body().contains("\"status\":404"));
             assertTrue(answer.body(), answer.body().contains("\"status\":400"));
             assertEquals(200, send(node, "GET", "/original/_doc/success", null).statusCode());
             assertEquals(404, send(node, "GET", "/original/_doc/conditional", null).statusCode());
