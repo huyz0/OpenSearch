@@ -10,11 +10,15 @@ package org.opensearch.serverless.snapshot;
 
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
+import org.opensearch.serverless.settings.SettingsProvider;
+
+import java.util.List;
 
 /** Node settings of the snapshot take. */
-public final class SnapshotSettings {
+public final class SnapshotSettings implements SettingsProvider {
 
-    private SnapshotSettings() {}
+    /** Used by {@link java.util.ServiceLoader}. */
+    public SnapshotSettings() {}
 
     /**
      * Whether a take records the aliases that name each index it captures, so a restore can bring them back. Off, a take
@@ -79,4 +83,16 @@ public final class SnapshotSettings {
         org.opensearch.common.unit.TimeValue.ZERO,
         Property.NodeScope
     );
+
+    @Override
+    public List<Setting<?>> settings() {
+        return List.of(
+            CAPTURE_ALIASES,
+            PARTIAL_SHARDS,
+            CAPTURE_GLOBAL_STATE,
+            RESTORE_BACKGROUND,
+            RESTORE_BACKGROUND_MAX,
+            RESTORE_BACKGROUND_GRACE
+        );
+    }
 }

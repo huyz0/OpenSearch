@@ -18,8 +18,9 @@
  *                 alike). Every package must be given a layer here.
  *   Setting keys  A "serverless.*" or "index.serverless.*" string literal belongs in a *Settings class, so every
  *                 setting has one definition that can be listed and validated.
- *   Providers     Every class that implements SettingsProvider is listed in its services file, and every listed
- *                 class exists, so no package's settings go missing from the registry. Not baselined.
+ *   Providers     Every class that implements SettingsProvider is listed in its services file, every listed
+ *                 class exists, and every *Settings class that defines a key implements SettingsProvider, so no
+ *                 package's settings go missing from the registry. Not baselined.
  *   Class size    No main source file over 1,000 lines. Listed files may shrink but not grow.
  *   Package size  No package over 40 files, not counting its SettingsProvider classes, which only define settings.
  *                 Listed packages may shrink but not grow.
@@ -155,11 +156,25 @@ def checkStructure = tasks.register('checkServerlessStructure') {
       ? servicesFile.readLines('UTF-8').collect { it.trim() }.findAll { it && it.startsWith('#') == false } as Set
       : [] as Set
     def implementedProviders = new TreeSet<String>()
+    def keysOutsideProviders = new TreeSet<String>()
+    def keyLiteral = ~/"(index\.)?serverless\.[a-z_][a-z0-9_.]*"/
     structureSourceRoot.eachFileRecurse(groovy.io.FileType.FILES) { f ->
-      if (f.name.endsWith('.java') && f.getText('UTF-8') =~ /\bimplements\s+([\w.]+\s*,\s*)*SettingsProvider\b/) {
-        def path = structureSourceRoot.toPath().relativize(f.toPath()).toString().replace('\\', '/')
-        implementedProviders << 'org.opensearch.serverless.' + path.replace('/', '.').replaceAll(/\.java$/, '')
+      if (f.name.endsWith('.java') == false) {
+        return
       }
+      def text = f.getText('UTF-8')
+      def path = structureSourceRoot.toPath().relativize(f.toPath()).toString().replace('\\', '/')
+      if (text =~ /\bimplements\s+([\w.]+\s*,\s*)*SettingsProvider\b/) {
+        implementedProviders << 'org.opensearch.serverless.' + path.replace('/', '.').replaceAll(/\.java$/, '')
+      } else if (f.name.endsWith('Settings.java') && keyLiteral.matcher(text).find()) {
+        // Its keys are read but not in the registry: a node given one logs it as a misspelling, and the
+        // cluster settings check refuses it as unknown.
+        keysOutsideProviders << path
+      }
+    }
+    if (keysOutsideProviders) {
+      problems << "Providers: define setting keys but do not implement SettingsProvider (implement it, return the " +
+        "settings, and list the class in ${servicesFile.name}):\n  " + keysOutsideProviders.join('\n  ')
     }
     def unlisted = implementedProviders.findAll { listedProviders.contains(it) == false }
     def missing = listedProviders.findAll { implementedProviders.contains(it) == false }

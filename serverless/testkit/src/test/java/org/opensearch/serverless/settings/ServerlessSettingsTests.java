@@ -92,6 +92,19 @@ public class ServerlessSettingsTests extends OpenSearchTestCase {
         assertEquals(List.of("serverless.activation.max_shard"), ServerlessSettings.unknownNodeKeys(settings));
     }
 
+    public void testSnapshotAndTaskSettingsAreNotReportedAsMisspelt() {
+        final Settings settings = Settings.builder()
+            .put("serverless.tasks.background.enabled", true)
+            .put("serverless.snapshots.restore.background.enabled", true)
+            .put("serverless.snapshots.restore.background.max", 4)
+            .put("serverless.snapshots.restore.background.grace", "10s")
+            .put("serverless.snapshots.take.capture_aliases", true)
+            .put("serverless.snapshots.take.partial_shards", true)
+            .put("serverless.snapshots.take.capture_global_state", true)
+            .build();
+        assertEquals(List.of(), ServerlessSettings.unknownNodeKeys(settings));
+    }
+
     public void testTheMostSpecificLayerThatParsesWins() {
         assertEquals("index", LayeredSetting.resolve("index", "cluster", value -> value, "node"));
         assertEquals("cluster", LayeredSetting.resolve(null, "cluster", value -> value, "node"));
