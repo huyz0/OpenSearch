@@ -48,7 +48,7 @@ public final class NodeLogTakeover {
     private static final org.apache.logging.log4j.Logger logger = org.apache.logging.log4j.LogManager.getLogger(NodeLogTakeover.class);
 
     /** How many times a fence is searched for again after the predecessor's lease moved past it. */
-    static final int MAX_REFENCES = 8;
+    public static final int MAX_REFENCES = 8;
 
     private final NodeLogStore log;
     private final List<NodeLogEpoch> epochs;
@@ -177,7 +177,8 @@ public final class NodeLogTakeover {
     /**
      * Fences every epoch the lease names and reads each one's last header, if that has not been done.
      *
-     * @throws IOException if a fence or a read fails; the next call tries again
+     * @throws IOException if a fence or a read fails, or the predecessor's lease kept deleting past the fence for
+     *     {@link #MAX_REFENCES} rereads; the next call tries again
      */
     public synchronized void fenceAll() throws IOException {
         if (lastHeaders != null) {
@@ -195,6 +196,7 @@ public final class NodeLogTakeover {
             );
         }
         if (reread != null) {
+            boolean settled = false;
             for (int attempt = 0; attempt < MAX_REFENCES; attempt++) {
                 boolean moved = false;
                 for (NodeLogEpoch now : reread.epochs()) {
@@ -214,8 +216,17 @@ public final class NodeLogTakeover {
                     }
                 }
                 if (moved == false) {
+                    settled = true;
                     break;
                 }
+            }
+            // A fence placed in the last round was never checked against a newer lease: it may be in a hole the writer
+            // never reaches, so going on from it could miss records the writer acknowledged. Nothing is kept, and the next
+            // call tries again.
+            if (settled == false) {
+                throw new IOException(
+                    "the lease of " + log.nodeId() + " deleted past the fence " + MAX_REFENCES + " times in a row; the takeover is retried"
+                );
             }
         }
         final Map<Long, Optional<Header>> found = new ConcurrentHashMap<>();
