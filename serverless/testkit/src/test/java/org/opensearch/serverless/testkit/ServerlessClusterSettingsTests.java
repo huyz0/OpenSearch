@@ -178,6 +178,62 @@ public class ServerlessClusterSettingsTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * A shell setting is checked against the registry: an unknown {@code serverless.} key, an index setting, and a node
+     * setting the register is never read for are each refused with core's message and nothing is written; a key outside the
+     * shell's prefixes is still kept as written, and a stray shell key already stored can still be removed.
+     */
+    public void testShellSettingsAreCheckedAgainstTheRegistry() throws Exception {
+        final AtomicLong clock = new AtomicLong(1_000L);
+        final MetadataPlane plane = planeOver(createTempDir(), clock);
+        plane.clusterConfig().update(java.util.Map.of("serverless.stray", "kept before the check"));
+
+        try (ServerlessNode node = new ServerlessNode(nodeSettings("cluster-config-registry"))) {
+            node.startup().start();
+            node.setMetadataPlane(plane);
+            final TransportAddress http = node.boundHttpAddress().publishAddress();
+
+            final Response typo = send(http, "PUT", "/_cluster/settings", "{\"persistent\":{\"serverless.segment_placment\":\"node\"}}");
+            assertEquals(typo.body(), 400, typo.status());
+            assertTrue(typo.body(), typo.body().contains("unknown setting [serverless.segment_placment]"));
+
+            final Response index = send(http, "PUT", "/_cluster/settings", "{\"persistent\":{\"index.serverless.bucket\":\"b\"}}");
+            assertEquals(index.body(), 400, index.status());
+            assertTrue(index.body(), index.body().contains("unknown setting [index.serverless.bucket]"));
+
+            final Response nodeOnly = send(http, "PUT", "/_cluster/settings", "{\"persistent\":{\"serverless.roles\":\"search\"}}");
+            assertEquals(nodeOnly.body(), 400, nodeOnly.status());
+            assertTrue(nodeOnly.body(), nodeOnly.body().contains("persistent setting [serverless.roles], not dynamically updateable"));
+
+            final Response mixed = send(
+                http,
+                "PUT",
+                "/_cluster/settings",
+                "{\"persistent\":{\"my.setting\":\"x\",\"serverless.nope\":\"y\"}}"
+            );
+            assertEquals("one refused key refuses the whole update", 400, mixed.status());
+            assertNull(plane.clusterConfig().read().settings().get("my.setting"));
+
+            final Response served = send(
+                http,
+                "PUT",
+                "/_cluster/settings",
+                "{\"persistent\":{\"my.setting\":\"x\",\"serverless.cost.tenant_levels\":\"\",\"serverless\":{\"janitor\":{\"dry_run\":true}}}}"
+            );
+            assertEquals(served.body(), 200, served.status());
+            assertEquals("x", plane.clusterConfig().read().settings().get("my.setting"));
+            assertEquals(
+                "a key Rust nodes read is kept",
+                "true",
+                plane.clusterConfig().read().settings().get("serverless.janitor.dry_run")
+            );
+
+            final Response removed = send(http, "PUT", "/_cluster/settings", "{\"persistent\":{\"serverless.stray\":null}}");
+            assertEquals("a stored stray key can still be removed: " + removed.body(), 200, removed.status());
+            assertNull(plane.clusterConfig().read().settings().get("serverless.stray"));
+        }
+    }
+
     /** A non-empty transient block is refused, not silently dropped or silently treated as persistent. */
     public void testANonEmptyTransientBlockIsRefused() throws Exception {
         final AtomicLong clock = new AtomicLong(1_000L);

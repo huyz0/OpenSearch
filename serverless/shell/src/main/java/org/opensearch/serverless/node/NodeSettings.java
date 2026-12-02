@@ -166,6 +166,25 @@ public final class NodeSettings implements SettingsProvider {
         Property.NodeScope
     );
 
+    /**
+     * The dynamic settings Rust nodes read from the same register in a mixed fleet. A Java node never applies them, but it
+     * keeps what it is given, as the register is shared; kept in step with the Rust port's dynamic {@code serverless.} keys.
+     */
+    public static final java.util.Set<String> READ_BY_RUST_NODES = java.util.Set.of(
+        "serverless.extensions.pins.allowed",
+        "serverless.janitor.dry_run",
+        "serverless.janitor.minimum_unreferenced_millis",
+        "serverless.janitor.orphan_slice_budget",
+        "serverless.janitor.orphan_slice_interval_millis",
+        "serverless.janitor.orphan_max_pins",
+        "serverless.janitor.orphan_max_pin_records",
+        "serverless.search.prune.enabled",
+        "serverless.search.prune.keep_millis",
+        "serverless.search.refresh_visibility",
+        "serverless.split.enabled",
+        "serverless.split.max_unit_bytes"
+    );
+
     /** Used by {@link java.util.ServiceLoader}. */
     public NodeSettings() {}
 

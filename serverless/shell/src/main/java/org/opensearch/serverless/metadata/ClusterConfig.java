@@ -31,13 +31,10 @@ import java.util.Map;
 /**
  * The {@code cluster/config} register: settings an operator sets, one register, CAS on conflict.
  *
- * <p><b>A store, not a settings service.</b> Core's {@code ClusterSettings} validates a key against a
- * registry of definitions plugins and modules contribute — types, defaults, validators, which are dynamic
- * and which need a restart. Building that here would mean either faking a registry this shell does not
- * have or reaching into core's, and either way inventing a guarantee — "this key is known and this value
- * is legal" — that nobody has actually checked. This register holds whatever an operator puts in it and
- * hands back whatever is there. Validating these setting definitions is a plugin's job, or an
- * operator's; persisting a key does not apply it to a runtime settings service.
+ * <p><b>A store, not a settings service.</b> This register holds what it is given and hands back what is there; it does not
+ * apply anything. What may be written is decided before it is called: {@code ClusterSettingsHandler#admit} holds the shell's
+ * own {@code serverless.} keys to its settings registry and plugins' keys to their own definitions, and leaves every other key
+ * as written.
  *
  * <p><b>Only {@code persistent}, never {@code transient}.</b> Not an oversight: transient cluster settings
  * are a footgun even where they exist — silently reset on a full restart, and the source of the exact
