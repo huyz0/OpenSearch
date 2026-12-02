@@ -27,8 +27,19 @@ public final class TaskSettings implements SettingsProvider {
      */
     public static final Setting<Boolean> BACKGROUND = Setting.boolSetting("serverless.tasks.background.enabled", false, Property.NodeScope);
 
+    /**
+     * The longest {@code GET /_tasks/{id}?wait_for_completion=true} waits, whatever {@code timeout} it asks for; past it the
+     * caller gets core's 504 and asks again. Each waiter holds one of a node's few waiting slots, so the slots turn over.
+     */
+    public static final Setting<org.opensearch.common.unit.TimeValue> WAIT_MAX = Setting.timeSetting(
+        "serverless.tasks.wait.max",
+        org.opensearch.common.unit.TimeValue.timeValueMinutes(5),
+        org.opensearch.common.unit.TimeValue.timeValueMillis(1),
+        Property.NodeScope
+    );
+
     @Override
     public List<Setting<?>> settings() {
-        return List.of(BACKGROUND);
+        return List.of(BACKGROUND, WAIT_MAX);
     }
 }

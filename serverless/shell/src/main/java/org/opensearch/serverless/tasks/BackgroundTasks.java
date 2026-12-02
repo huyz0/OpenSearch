@@ -35,6 +35,8 @@ public final class BackgroundTasks {
     public static final int MAX_FINISHED = 128;
     /** The most bytes an ended task's answer keeps; a larger one keeps its counts and drops its failures. */
     public static final int MAX_ENTRY_BYTES = 64 * 1024;
+    /** The most callers waiting at once for a task to end; one more is refused. */
+    public static final int MAX_WAITERS = 64;
     /** How long an ended task stays readable. */
     public static final long TTL_NANOS = java.util.concurrent.TimeUnit.HOURS.toNanos(1);
 
@@ -52,6 +54,7 @@ public final class BackgroundTasks {
     /** Every task held, running or ended, oldest first. Guarded by itself. */
     private final Map<Long, BackgroundTask> tasks = new LinkedHashMap<>();
     private int running;
+    private final java.util.concurrent.atomic.AtomicInteger waiters = new java.util.concurrent.atomic.AtomicInteger();
 
     /**
      * A node's tasks.
@@ -187,6 +190,33 @@ public final class BackgroundTasks {
             }
             return out;
         }
+    }
+
+    /**
+     * Takes a waiter's slot: a caller waiting for a task to end holds one until it answers.
+     *
+     * @return false if {@link #MAX_WAITERS} already wait
+     */
+    public boolean tryWait() {
+        while (true) {
+            final int now = waiters.get();
+            if (now >= MAX_WAITERS) {
+                return false;
+            }
+            if (waiters.compareAndSet(now, now + 1)) {
+                return true;
+            }
+        }
+    }
+
+    /** Gives back a slot {@link #tryWait} took. */
+    public void endWait() {
+        waiters.decrementAndGet();
+    }
+
+    /** {@return how many callers wait now} */
+    public int waiters() {
+        return waiters.get();
     }
 
     /** {@return the node's id, which names its tasks} */

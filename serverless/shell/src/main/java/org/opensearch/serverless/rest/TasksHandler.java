@@ -8,6 +8,7 @@
 
 package org.opensearch.serverless.rest;
 
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.rest.RestStatus;
@@ -36,7 +37,8 @@ import java.util.function.Supplier;
  * transport, and its answer relayed; the listing is this node's running tasks. Any other parameter is refused, as core
  * refuses an unknown one. Each call passes the plugins' action filters under core's own action name: a listing under
  * {@code cluster:monitor/tasks/lists}, a read under {@code cluster:monitor/task/get}, a cancel under
- * {@code cluster:admin/tasks/cancel}. Off by default, with {@code wait_for_completion=false}: then every route answers 501.
+ * {@code cluster:admin/tasks/cancel}. A read with {@code wait_for_completion=true} waits for the task to end, up to its
+ * {@code timeout} (core's 30 s by default, at most {@code serverless.tasks.wait.max}), then answers core's 504. Off by default, with {@code wait_for_completion=false}: then every route answers 501.
  */
 public final class TasksHandler extends BaseRestHandler {
 
@@ -166,6 +168,18 @@ public final class TasksHandler extends BaseRestHandler {
             action = org.opensearch.action.admin.cluster.node.tasks.get.GetTaskAction.NAME;
             described = new org.opensearch.action.admin.cluster.node.tasks.get.GetTaskRequest().setTaskId(id);
         }
+        // Read only here, so a listing or a cancel still refuses them as unknown.
+        final boolean wait = op == TaskAnswers.Op.GET && request.paramAsBoolean("wait_for_completion", false);
+        if (op == TaskAnswers.Op.GET) {
+            final TimeValue asked = request.paramAsTime("timeout", DEFAULT_WAIT);
+            final TimeValue longest = org.opensearch.serverless.tasks.TaskSettings.WAIT_MAX.get(serving.settings());
+            final TimeValue timeout = asked.compareTo(longest) > 0 ? longest : asked;
+            if (wait) {
+                ((org.opensearch.action.admin.cluster.node.tasks.get.GetTaskRequest) described).setWaitForCompletion(true)
+                    .setTimeout(timeout);
+                return channel -> waitOffThread(channel, serving, action, described, taskId, timeout, () -> read(serving, owner, number));
+            }
+        }
         // Another node's task is asked there, which waits for that node; the filters may wait too. Neither on this thread.
         return channel -> gatedOffThread(
             channel,
@@ -176,6 +190,57 @@ public final class TasksHandler extends BaseRestHandler {
                 ? TaskAnswers.answer(tasks(serving), op, number)
                 : TaskCalls.of(serving).call(owner, op, number)
         );
+    }
+
+    /** How long a wait lasts when the caller names no timeout: core's. */
+    static final TimeValue DEFAULT_WAIT = TimeValue.timeValueSeconds(30);
+
+    private static TaskAnswers.Answer read(NodeContext serving, String owner, long number) throws IOException {
+        return owner.equals(serving.localNode().getId())
+            ? TaskAnswers.answer(tasks(serving), TaskAnswers.Op.GET, number)
+            : TaskCalls.of(serving).call(owner, TaskAnswers.Op.GET, number);
+    }
+
+    /**
+     * Waits for a task to end, through the plugins' action filters once for the whole wait. The reads run on the generic
+     * pool: a relayed one waits up to the transport timeout, and the management pool is kept for listings and cancels.
+     */
+    private void waitOffThread(
+        RestChannel channel,
+        NodeContext serving,
+        String action,
+        org.opensearch.action.ActionRequest described,
+        String taskId,
+        TimeValue timeout,
+        org.opensearch.common.CheckedSupplier<TaskAnswers.Answer, Exception> read
+    ) {
+        final org.opensearch.core.action.ActionListener<TaskAnswers.Answer> reply = org.opensearch.core.action.ActionListener.wrap(
+            answer -> send(channel, answer),
+            e -> {
+                try {
+                    channel.sendResponse(org.opensearch.serverless.restcore.RestReplies.failure(channel, e));
+                } catch (IOException nested) {
+                    org.opensearch.serverless.restcore.RestReplies.logResponseFailure(logger, "tasks", nested);
+                }
+            }
+        );
+        try {
+            serving.threadPool()
+                .executor(ThreadPool.Names.GENERIC)
+                .execute(
+                    () -> serving.services()
+                        .actionGate()
+                        .runAsync(
+                            action,
+                            described,
+                            (admitted, listener) -> TaskWait.start(serving.threadPool(), tasks(serving), taskId, read, timeout, listener),
+                            org.opensearch.serverless.action.ActionGate.<TaskAnswers.Answer>opaque(),
+                            reply
+                        )
+                );
+        } catch (RuntimeException e) {
+            reply.onFailure(e);
+        }
     }
 
     /**
