@@ -21,6 +21,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** A successor fences every epoch a predecessor's lease names, once, and reads any shard's unpublished records by name. */
 public class NodeLogTakeoverTests extends OpenSearchTestCase {
@@ -146,6 +147,27 @@ public class NodeLogTakeoverTests extends OpenSearchTestCase {
             final NodeLogTakeover takeover = new NodeLogTakeover(log, stale, "node-2", 2L, () -> now);
             assertEquals("found above the hole the deletion left", List.of("b-after"), ids(takeover.records(B)));
             expectThrows(IOException.class, () -> writer.commit(B, 1L, one("after-the-fence", 1)));
+        }
+    }
+
+    public void testALeaseThatKeepsDeletingPastTheFenceFailsTheTakeover() throws Exception {
+        try (FsBlobStore store = new FsBlobStore(8192, createTempDir(), false)) {
+            final NodeLogStore log = new NodeLogStore(store, BlobPath.cleanPath(), "node-1");
+            final NodeLogCommitter writer = committer(log);
+            writer.commit(A, 1L, one("a0", 0));
+            final List<NodeLogEpoch> lease = writer.positions();
+            final AtomicInteger rereads = new AtomicInteger();
+            // Every reread names a trim point above any fence the takeover could place, so each fence may be in a hole.
+            final NodeLogTakeover takeover = new NodeLogTakeover(log, lease, "node-2", 2L, () -> {
+                rereads.incrementAndGet();
+                return List.of(new NodeLogEpoch(0L, 1L << 40, 0L));
+            });
+
+            final IOException failure = expectThrows(IOException.class, takeover::fenceAll);
+            assertTrue(failure.getMessage(), failure.getMessage().contains("deleted past the fence"));
+            assertEquals("one reread a round", NodeLogTakeover.MAX_REFENCES, rereads.get());
+            expectThrows(IOException.class, () -> takeover.records(A));
+            assertEquals("nothing cached: the next call tries again", 2 * NodeLogTakeover.MAX_REFENCES, rereads.get());
         }
     }
 
