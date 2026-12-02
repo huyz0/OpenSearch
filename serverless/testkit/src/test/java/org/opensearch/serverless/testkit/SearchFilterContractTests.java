@@ -104,7 +104,14 @@ public class SearchFilterContractTests extends OpenSearchTestCase {
     }
 
     public void testUnsupportedRewrittenSourcesAreRefused() throws Exception {
-        assertUnsupported(request -> request.source().collapse(new org.opensearch.search.collapse.CollapseBuilder("tenant")));
+        assertUnsupported(
+            request -> request.source()
+                .collapse(
+                    new org.opensearch.search.collapse.CollapseBuilder("tenant").setInnerHits(
+                        new org.opensearch.index.query.InnerHitBuilder("expanded")
+                    )
+                )
+        );
     }
 
     public void testChangedSearchTypeIsNotSilentlyIgnored() throws Exception {

@@ -446,13 +446,16 @@ public class ServerlessVendorCompatibilityTests extends OpenSearchTestCase {
                 "POST",
                 "/_msearch?typed_keys=true",
                 "{\"index\":\"alpha\"}\n{\"query\":{\"match_all\":{}}}\n"
-                    + "{\"indices\":[\"alpha\"],\"ignore_unavailable\":true}\n{\"query\":{\"match_all\":{}},\"collapse\":{\"field\":\"tag\"}}\n"
+                    + "{\"indices\":[\"alpha\"],\"ignore_unavailable\":true}\n{\"query\":{\"match_all\":{}},\"collapse\":{\"field\":\"tag\",\"inner_hits\":{\"name\":\"x\"}}}\n"
                     + "{\"index\":\"ghost\"}\n{\"query\":{\"match_all\":{}}}\n"
             );
             assertEquals(batch.body(), 200, batch.status());
             assertTrue("took first: " + batch.body(), batch.body().startsWith("{\"took\":"));
             assertTrue("a served item carries status 200: " + batch.body(), batch.body().contains("\"status\":200"));
-            assertTrue("collapse is refused inside a batch as it is outside one: " + batch.body(), batch.body().contains("\"status\":501"));
+            assertTrue(
+                "collapse inner_hits is refused inside a batch as it is outside one: " + batch.body(),
+                batch.body().contains("\"status\":501")
+            );
             assertTrue(
                 "a missing index is that line's 404, not silently dropped: " + batch.body(),
                 batch.body().contains("\"status\":404")
