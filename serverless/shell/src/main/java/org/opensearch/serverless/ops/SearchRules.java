@@ -83,6 +83,24 @@ public final class SearchRules {
             // search per group, which this does not run.
             return "inner_hits under collapse is not supported: expanding a group is a further search per group";
         }
+        if (source.collapse() != null && source.docValueFields() != null) {
+            for (var field : source.docValueFields()) {
+                if (field.field.equals(source.collapse().getField()) && field.format != null) {
+                    // The merge groups on the value each hit carries for the field; a format could make two values
+                    // a shard kept apart read the same.
+                    return "a docvalue_fields format on the collapse field is not supported";
+                }
+            }
+        }
+        if (source.collapse() != null && source.fetchFields() != null) {
+            for (var field : source.fetchFields()) {
+                if (org.opensearch.common.regex.Regex.simpleMatch(field.field, source.collapse().getField())) {
+                    // fields replaces the hit's value of the field with what _source holds, which a normalizer or a
+                    // format can make differ from the value the shard grouped on.
+                    return "fields naming the collapse field is not supported: the merge groups on the value the hit carries";
+                }
+            }
+        }
         if (source.suggest() != null) {
             return "suggest is not supported";
         }

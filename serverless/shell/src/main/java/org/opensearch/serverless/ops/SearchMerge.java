@@ -114,7 +114,8 @@ final class SearchMerge {
             List<org.opensearch.action.search.ShardSearchFailure> failures
         ) {
             hits.sort(order(source));
-            collapse(hits, source);
+            hitBytes -= collapse(hits, source);
+            settle(serving);
             final List<SearchHit> page = hits.stream().skip(from).limit(size).collect(java.util.stream.Collectors.toList());
             // In shard order rather than in the order the failures happened to be recorded, so two runs of
             // the same broken search report the same list.
@@ -175,11 +176,13 @@ final class SearchMerge {
                     merged.hits.sort(order);
                     // Before the cut, so the window holds groups rather than a group's repeats from other shards.
                     merged.hitBytes -= collapse(merged.hits, source);
-                    final var discarded = merged.hits.subList(window, merged.hits.size());
-                    // Each discarded hit is visited at most once more. Retained large fields and
-                    // aggregation trees are not walked again for every incoming shard.
-                    merged.hitBytes -= ResponseMemory.hits(discarded);
-                    discarded.clear();
+                    if (merged.hits.size() > window) {
+                        final var discarded = merged.hits.subList(window, merged.hits.size());
+                        // Each discarded hit is visited at most once more. Retained large fields and
+                        // aggregation trees are not walked again for every incoming shard.
+                        merged.hitBytes -= ResponseMemory.hits(discarded);
+                        discarded.clear();
+                    }
                     merged.settle(serving);
                 }
                 absorbInto(merged, answer);
@@ -290,18 +293,6 @@ final class SearchMerge {
     }
 
     /**
-     * How hits from different shards are ranked against each other.
-     *
-     * <p>By score unless the client asked for a sort, in which case by the sort keys each shard attached to
-     * its hits. That is the whole of what "sort is not supported" used to mean: every shard could already
-     * sort itself — the query goes through the same {@code SearchService} a classic node uses — and the
-     * missing piece was a comparator here. Merging sorted shards by score would have returned the right
-     * documents in the wrong order, which is worse than refusing.
-     *
-     * @param source what the client asked for
-     * @return the comparator to merge with
-     */
-    /**
      * Keeps the first hit of each value of the collapse field in hits sorted in the search's order, as core's merge of
      * collapsed shard answers does: each shard answered its best hit per value, so the first across shards is the best.
      * Hits without a value are one group, as they are on a shard. Does nothing for a search that does not collapse.
@@ -332,6 +323,18 @@ final class SearchMerge {
     /** The group of hits without a value of the collapse field. */
     private static final Object NO_VALUE = new Object();
 
+    /**
+     * How hits from different shards are ranked against each other.
+     *
+     * <p>By score unless the client asked for a sort, in which case by the sort keys each shard attached to
+     * its hits. That is the whole of what "sort is not supported" used to mean: every shard could already
+     * sort itself — the query goes through the same {@code SearchService} a classic node uses — and the
+     * missing piece was a comparator here. Merging sorted shards by score would have returned the right
+     * documents in the wrong order, which is worse than refusing.
+     *
+     * @param source what the client asked for
+     * @return the comparator to merge with
+     */
     static java.util.Comparator<SearchHit> order(SearchSourceBuilder source) {
         if (source.sorts() == null || source.sorts().isEmpty()) {
             // Descending by score. An unscored hit sorts last rather than unpredictably: a shard that

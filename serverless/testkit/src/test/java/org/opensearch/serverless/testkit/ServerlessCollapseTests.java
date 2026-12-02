@@ -38,6 +38,7 @@ public class ServerlessCollapseTests extends OpenSearchTestCase {
         + "\"team\":{\"type\":\"long\"},\"msg\":{\"type\":\"text\"}}}";
     private static final String[] USERS = { "ann", "bob", "cid" };
     private static final int PER_USER = 8;
+    private int perUser = PER_USER;
 
     private ServerlessNode node;
 
@@ -51,9 +52,14 @@ public class ServerlessCollapseTests extends OpenSearchTestCase {
 
     /** Three users with eight documents each over two shards, so every user is on both; n is unique, highest for ann. */
     private void seeded() throws Exception {
+        seeded(2, PER_USER);
+    }
+
+    private void seeded(int shards, int documentsPerUser) throws Exception {
+        perUser = documentsPerUser;
         final AtomicLong clock = new AtomicLong(1_000L);
         final MetadataPlane plane = new MetadataPlane(new FsBlobStore(1024, createTempDir(), false), BlobPath.cleanPath(), clock::get, TTL);
-        plane.createIndex(new IndexDescriptor("alpha", "uuid-alpha-00000000", 2, MAPPING, null));
+        plane.createIndex(new IndexDescriptor("alpha", "uuid-alpha-00000000", shards, MAPPING, null));
         node = new ServerlessNode(
             Settings.builder()
                 .put("node.name", "collapse")
@@ -68,12 +74,13 @@ public class ServerlessCollapseTests extends OpenSearchTestCase {
         node.startup().start();
         node.setMetadataPlane(plane);
         final BackgroundReconciler loop = new BackgroundReconciler(node, plane);
-        loop.want("alpha", 0);
-        loop.want("alpha", 1);
+        for (int shard = 0; shard < shards; shard++) {
+            loop.want("alpha", shard);
+        }
         loop.tick(clock.get());
         final StringBuilder body = new StringBuilder();
         for (int u = 0; u < USERS.length; u++) {
-            for (int i = 0; i < PER_USER; i++) {
+            for (int i = 0; i < perUser; i++) {
                 final int n = (USERS.length - u) * 100 + i;
                 body.append("{\"index\":{\"_id\":\"")
                     .append(USERS[u])
@@ -114,6 +121,57 @@ public class ServerlessCollapseTests extends OpenSearchTestCase {
         final List<Map<String, Object>> hits = hits(search("{\"sort\":[{\"n\":\"desc\"}],\"collapse\":{\"field\":\"team\"},\"size\":10}"));
         // ann-7 has no team; ann-6 team 2, ann-4 team 0; every other document repeats one of those three groups.
         assertEquals(List.of("ann-7", "ann-6", "ann-4"), ids(hits));
+    }
+
+    public void testManyShardsAnsweringOneGroupMergeToIt() throws Exception {
+        // Five shards each answer ann's best hit; the pile passes twice the window and collapses below it.
+        seeded(5, 40);
+        final Map<String, Object> answer = search(
+            "{\"query\":{\"term\":{\"user\":\"ann\"}},\"sort\":[{\"n\":\"desc\"}],\"collapse\":{\"field\":\"user\"},\"size\":2}"
+        );
+        assertEquals(answer.toString(), List.of("ann-39"), ids(hits(answer)));
+        assertEquals(40, total(answer));
+    }
+
+    /** Core refuses these on the shard with a search exception, a 500, and names the reason; so does this. */
+    public void testWhatCoreRefusesWithCollapseIsRefused() throws Exception {
+        seeded();
+        final Response rescored = send(
+            "POST",
+            "/alpha/_search",
+            "{\"query\":{\"match\":{\"msg\":\"hello\"}},\"collapse\":{\"field\":\"user\"},"
+                + "\"rescore\":{\"window_size\":5,\"query\":{\"rescore_query\":{\"match_all\":{}}}}}"
+        );
+        assertEquals(rescored.body(), 500, rescored.status());
+        assertTrue(rescored.body(), rescored.body().contains("cannot use `collapse` in conjunction with `rescore`"));
+        final Response after = send(
+            "POST",
+            "/alpha/_search",
+            "{\"sort\":[{\"n\":\"desc\"}],\"search_after\":[500],\"collapse\":{\"field\":\"user\"}}"
+        );
+        assertEquals(after.body(), 500, after.status());
+        assertTrue(after.body(), after.body().contains("collapse field and sort field must be the same"));
+        final Response formatted = send(
+            "POST",
+            "/alpha/_search",
+            "{\"collapse\":{\"field\":\"team\"},\"docvalue_fields\":[{\"field\":\"team\",\"format\":\"0\"}]}"
+        );
+        assertEquals(formatted.body(), 501, formatted.status());
+        final Response fetched = send("POST", "/alpha/_search", "{\"collapse\":{\"field\":\"user\"},\"fields\":[\"*\"]}");
+        assertEquals(fetched.body(), 501, fetched.status());
+    }
+
+    public void testCollapseIsServedInsideAMultiSearch() throws Exception {
+        seeded();
+        final Response batch = send(
+            "POST",
+            "/_msearch",
+            "{\"index\":\"alpha\"}\n{\"sort\":[{\"n\":\"desc\"}],\"collapse\":{\"field\":\"user\"}}\n"
+        );
+        assertEquals(batch.body(), 200, batch.status());
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> first = ((List<Map<String, Object>>) parse(batch.body()).get("responses")).get(0);
+        assertEquals(first.toString(), List.of("ann-7", "bob-7", "cid-7"), ids(hits(first)));
     }
 
     public void testInnerHitsUnderCollapseAreRefused() throws Exception {
