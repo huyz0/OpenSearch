@@ -103,6 +103,7 @@ final class NodeWiring {
         controller.registerHandler(
             guarded.apply(new org.opensearch.serverless.rest.DeleteByQueryHandler(() -> node, () -> node.metadataPlane()))
         );
+        controller.registerHandler(guarded.apply(new org.opensearch.serverless.rest.TasksHandler(() -> node)));
         // Snapshot/restore, backed by this deployment's own object store rather than a distinct
         // repository backend.
         controller.registerHandler(

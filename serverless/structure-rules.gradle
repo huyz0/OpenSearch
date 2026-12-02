@@ -39,7 +39,7 @@ def structureLayers = [
   metadata: 6,
   engine: 7, script: 7, write: 7, action: 7,
   shard: 8,
-  plugins: 9,
+  plugins: 9, tasks: 9,
   node: 10,
   split: 11,
   forwarding: 12,

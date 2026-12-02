@@ -424,6 +424,29 @@ public final class ShardOperations {
     }
 
     /**
+     * Makes the by-query walks of these operations stop, before their next page, once {@code cancelled} answers true.
+     *
+     * @param cancelled whether the caller asked them to stop
+     * @return these operations
+     */
+    public ShardOperations cancelledBy(java.util.function.BooleanSupplier cancelled) {
+        deletes.cancelledBy(cancelled);
+        return this;
+    }
+
+    /**
+     * Tells {@code started} once a by-query walk of these operations is admitted, validated and has found its index, before
+     * its first page: every refusal comes before it.
+     *
+     * @param started what to run then
+     * @return these operations
+     */
+    public ShardOperations startedBy(Runnable started) {
+        deletes.startedBy(started);
+        return this;
+    }
+
+    /**
      * Deletes every document a query matches.
      *
      * <p><b>Matched as a search sees the index when it starts.</b> As core matches against what each shard had refreshed
