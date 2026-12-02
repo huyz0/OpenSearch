@@ -290,11 +290,18 @@ public final class ClusterSettingsHandler extends BaseRestHandler {
      * @param written the register's settings after the write
      */
     public static void applyWritten(org.opensearch.serverless.node.NodeContext serving, Settings written) {
-        // This node's next publishes follow at once; the others within their next read of the register.
+        // This node's next publishes follow at once; the others read the register when the hint below reaches them, or at
+        // their next poll if it does not.
         org.opensearch.serverless.node.SegmentPlacement.applyCluster(serving, written);
         // And this node's plugins see their settings change when the write returns, as on a classic node.
         if (serving != null) {
             serving.pluginClusterSettings().apply(written);
+            final org.opensearch.serverless.transport.MetaChangeHints hints = org.opensearch.serverless.transport.MetaChangeHints.of(
+                serving
+            );
+            if (hints != null) {
+                hints.changed(org.opensearch.serverless.transport.MetaChangeHints.CLUSTER_SETTINGS);
+            }
         }
     }
 

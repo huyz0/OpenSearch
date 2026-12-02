@@ -10,26 +10,15 @@ package org.opensearch.serverless.transport;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.unit.TimeValue;
-import org.opensearch.serverless.membership.NodeLease;
 import org.opensearch.serverless.metadata.MetadataPlane;
 import org.opensearch.threadpool.ThreadPool;
-import org.opensearch.transport.ConnectionProfile;
-import org.opensearch.transport.Transport;
 import org.opensearch.transport.TransportChannel;
-import org.opensearch.transport.TransportRequestOptions;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A node that has joined tells its peers, and a peer that does not hold that incarnation reads its lease.
@@ -200,103 +189,13 @@ public final class LeaseAnnounce {
         final String ephemeralId = router.node.localNode().getEphemeralId();
         // A node that has not read the fleet yet knows no peers: one refresh, which its first renewal would make anyway.
         plane.membership().refreshIfOlderThan(Math.max(1_000L, plane.leaseTtlMillis() / 3));
-        final long now = plane.clock().getAsLong();
-        final List<String> peers = new ArrayList<>(
-            plane.membership()
-                .current()
-                .stream()
-                .filter(l -> l.nodeId().equals(self) == false && l.revoked() == false && l.isExpiredAt(now) == false)
-                .sorted(Comparator.comparing(NodeLease::nodeId))
-                .limit(MAX_ANNOUNCE)
-                .map(NodeLease::nodeId)
-                .toList()
+        return new PeerFanout(router, WORKERS, SEND_TIMEOUT).tellAll(
+            PeerFanout.livePeers(plane, self, MAX_ANNOUNCE),
+            LeaseAnnounceRequest.ACTION,
+            new LeaseAnnounceRequest(self, ephemeralId),
+            LeaseAnnounceResponse::new,
+            LeaseAnnounceResponse::read,
+            RETRY_WAITS_MILLIS
         );
-        if (peers.isEmpty()) {
-            return 0;
-        }
-        Collections.rotate(peers, -Math.floorMod(self.hashCode(), peers.size()));
-        final LeaseAnnounceRequest request = new LeaseAnnounceRequest(self, ephemeralId);
-        int read = 0;
-        List<String> open = peers;
-        for (int round = 0; round <= RETRY_WAITS_MILLIS.length && open.isEmpty() == false; round++) {
-            if (round > 0) {
-                Thread.sleep(RETRY_WAITS_MILLIS[round - 1]);
-            }
-            final Set<String> connected = new java.util.HashSet<>();
-            router.transportService.getConnectionManager().getAllConnectedNodes().forEach(n -> connected.add(n.getId()));
-            final Boolean[] answers = sendAll(open, request, connected);
-            final List<String> unanswered = new ArrayList<>();
-            for (int i = 0; i < answers.length; i++) {
-                if (answers[i] == null) {
-                    unanswered.add(open.get(i));
-                } else if (answers[i]) {
-                    read++;
-                }
-            }
-            open = unanswered;
-        }
-        return read;
-    }
-
-    /** Sends to every peer from up to {@link #WORKERS} threads; an answer each, or null for none. */
-    private Boolean[] sendAll(List<String> peers, LeaseAnnounceRequest request, Set<String> connected) throws InterruptedException {
-        final Boolean[] answers = new Boolean[peers.size()];
-        final AtomicInteger next = new AtomicInteger();
-        final int workers = Math.min(WORKERS, peers.size());
-        final CountDownLatch done = new CountDownLatch(workers);
-        for (int w = 0; w < workers; w++) {
-            router.transportService.getThreadPool().generic().execute(() -> {
-                try {
-                    for (int i = next.getAndIncrement(); i < answers.length; i = next.getAndIncrement()) {
-                        answers[i] = tell(peers.get(i), request, connected.contains(peers.get(i)));
-                    }
-                } finally {
-                    done.countDown();
-                }
-            });
-        }
-        done.await();
-        return answers;
-    }
-
-    /**
-     * Tells one peer; its answer, or null for none. A peer this node is not already connected to is told over a
-     * single-channel connection closed after the answer, so a joiner neither keeps a connection to every node of the fleet
-     * nor opens the full set of channels a pooled one takes.
-     */
-    private Boolean tell(String nodeId, LeaseAnnounceRequest request, boolean wasConnected) {
-        try {
-            final Optional<DiscoveryNode> peer = router.describe(nodeId);
-            if (peer.isEmpty()) {
-                return false;
-            }
-            if (wasConnected) {
-                return router.send(peer.get(), LeaseAnnounceRequest.ACTION, request, LeaseAnnounceResponse::new, SEND_TIMEOUT).read();
-            }
-            final ConnectionProfile oneChannel = ConnectionProfile.buildSingleChannelProfile(
-                TransportRequestOptions.Type.REG,
-                SEND_TIMEOUT,
-                SEND_TIMEOUT,
-                null,
-                false
-            );
-            try (Transport.Connection connection = router.transportService.openConnection(peer.get(), oneChannel)) {
-                return router.send(connection, LeaseAnnounceRequest.ACTION, request, LeaseAnnounceResponse::new, SEND_TIMEOUT).read();
-            }
-        } catch (Exception e) {
-            return answered(e) ? Boolean.FALSE : null;
-        }
-    }
-
-    /**
-     * Whether a failed call was answered: the peer replied, with an error, as one without the action or refusing the
-     * signature does. Not reaching it, losing the message and waiting past the timeout are no answer, and are tried again.
-     */
-    static boolean answered(Exception e) {
-        return (e instanceof java.io.IOException
-            || e instanceof org.opensearch.transport.ConnectTransportException
-            || e instanceof org.opensearch.transport.ReceiveTimeoutTransportException
-            || e instanceof org.opensearch.transport.SendRequestTransportException
-            || e instanceof org.opensearch.node.NodeClosedException) == false;
     }
 }
