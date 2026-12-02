@@ -854,7 +854,7 @@ public final class ShardRouter {
      * @return the timeout in milliseconds
      */
     public static long forwardTimeoutMillis(long leaseTtlMillis) {
-        return Math.min(DEFAULT_FORWARD_TIMEOUT_MILLIS, Math.max(1_000L, leaseTtlMillis));
+        return org.opensearch.serverless.node.NodeSettings.forwardWindowMillis(leaseTtlMillis);
     }
 
     /**

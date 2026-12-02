@@ -46,7 +46,7 @@ import java.util.concurrent.TimeUnit;
 @com.carrotsearch.randomizedtesting.annotations.TimeoutSuite(millis = 7_200_000)
 public class BackgroundRequestMeterTests extends OpenSearchTestCase {
 
-    private static final long TTL = 30_000L;
+    private static final long TTL = Long.getLong("tests.meter.background.ttl_millis", 30_000L);
     private static final long WINDOW = 250;
     private static final String MAPPING = "{\"properties\":{\"msg\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}";
     private static final int WRITE_EVERY_SECONDS = 10;

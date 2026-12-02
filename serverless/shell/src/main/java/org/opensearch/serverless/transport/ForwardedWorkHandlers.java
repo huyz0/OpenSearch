@@ -346,7 +346,7 @@ final class ForwardedWorkHandlers {
         }
     }
 
-    /** How old a shard-head may be and still count as evidence of ownership: one lease. */
+    /** How old a shard-head may be and still count as evidence of ownership: one lease, deliberately not capped as the forward timeout is. */
     private long headAgeBoundMillis() {
         final org.opensearch.serverless.metadata.MetadataPlane metadata = router.plane.get();
         return metadata == null ? ShardRouter.DEFAULT_FORWARD_TIMEOUT_MILLIS : Math.max(1_000L, metadata.leaseTtlMillis());

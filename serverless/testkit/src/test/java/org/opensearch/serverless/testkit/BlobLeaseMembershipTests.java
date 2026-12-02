@@ -321,6 +321,37 @@ public class BlobLeaseMembershipTests extends OpenSearchTestCase {
     }
 
     /**
+     * A refresh reads again a lease whose remembered copy runs out before the next refresh is due (a third of a
+     * lifetime), so between refreshes the snapshot never holds a run-out copy of a node that is renewing. A run-out
+     * copy sends every caller that checks liveness from the snapshot (forwarding, reader validation) to read the lease
+     * itself, once per call, until the next refresh: with a 60 s lease that window is 20 s.
+     */
+    public void testARefreshRereadsALeaseThatRunsOutBeforeTheNextRefresh() throws Exception {
+        final AtomicLong now = new AtomicLong(1_000L);
+        final CountingBlobStore store = new CountingBlobStore(new FsBlobStore(1024, createTempDir(), false));
+        final BlobLeaseMembership peer = new BlobLeaseMembership(store.blobContainer(BlobPath.cleanPath()), now::get, TTL);
+        final BlobLeaseMembership membership = new BlobLeaseMembership(store.blobContainer(BlobPath.cleanPath()), now::get, TTL);
+        peer.renew(lease("peer"));
+        assertEquals(1, membership.refresh().size());
+
+        // The peer renews on its own schedule; this node's copy is from the first read.
+        now.addAndGet(TTL / 3);
+        peer.renew(lease("peer"));
+        now.addAndGet(TTL / 3 + 1);
+        store.reset();
+        membership.refresh();
+        assertTrue("the copy runs out within a third of a lifetime, so it is read again", store.registerReads() >= 2);
+
+        // At the moment the first copy would have run out, the snapshot holds the renewed one.
+        now.addAndGet(TTL / 3);
+        final long at = now.get();
+        assertTrue(
+            "a renewing peer is live in the snapshot without another refresh",
+            membership.current().stream().anyMatch(l -> l.nodeId().equals("peer") && l.isExpiredAt(at) == false)
+        );
+    }
+
+    /**
      * A node that stops renewing still leaves the snapshot, on the schedule its own lease describes.
      *
      * <p>The saving is that an unexpired lease is not re-read. What must not follow is that a dead node

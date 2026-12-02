@@ -33,6 +33,21 @@ public final class NodeSettings implements SettingsProvider {
      */
     public static final long DEFAULT_LEASE_TTL_MILLIS = 60_000L;
 
+    /** The longest the forward window gets, whatever the lease TTL: the 30 s it was when leases were 30 s. */
+    public static final long MAX_FORWARD_WINDOW_MILLIS = 30_000L;
+
+    /**
+     * The forward window for a lease TTL: one lease, at least a second, at most {@link #MAX_FORWARD_WINDOW_MILLIS}. It
+     * bounds how long a forward waits, how long the transport remembers a nonce and accepts the previous secret
+     * generation, and so how stale a sender's copy of the secrets may be.
+     *
+     * @param leaseTtlMillis the lease TTL
+     * @return the window in milliseconds
+     */
+    public static long forwardWindowMillis(long leaseTtlMillis) {
+        return Math.min(MAX_FORWARD_WINDOW_MILLIS, Math.max(1_000L, leaseTtlMillis));
+    }
+
     /** The production descriptor refresh interval; see {@link #DESCRIPTOR_REFRESH_INTERVAL_MILLIS}. */
     public static final long DEFAULT_DESCRIPTOR_REFRESH_INTERVAL_MILLIS = 300_000L;
 

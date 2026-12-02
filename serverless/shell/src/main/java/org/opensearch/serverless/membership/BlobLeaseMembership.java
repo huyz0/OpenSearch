@@ -772,7 +772,7 @@ public final class BlobLeaseMembership implements MembershipSource {
             // ShardHeadStore reads the lease directly, and so does ShardRouter when it resolves an address
             // to forward to, precisely so that being wrong here costs a retry rather than a shard.
             final NodeLease known = lastRead.get(nodeId);
-            if (writingDigest == false && known != null && known.isExpiredAt(now) == false) {
+            if (writingDigest == false && known != null && known.isExpiredAt(now + refreshAheadMillis()) == false) {
                 live.add(known);
                 continue;
             }
@@ -906,12 +906,21 @@ public final class BlobLeaseMembership implements MembershipSource {
      * has run out here, since that is when a newer digest saves a read, and at most once a tenth of a lifetime. A node
      * the digest did not name, a new or a dead one, is read directly as before.
      */
+    /**
+     * How far ahead of its own stamp a remembered lease is read again: one renewal interval, the gap between refreshes,
+     * so a copy never runs out between two of them while its node renews. A run-out copy would send every liveness check
+     * that starts from the snapshot to read the lease itself, once per call, until the next refresh.
+     */
+    private long refreshAheadMillis() {
+        return ttlMillis / 3;
+    }
+
     private void mergeDigest(Set<String> ids, long now) {
         // Due when some lease would otherwise be read: while no digest covers anything any, and after that only one it named.
         boolean due = false;
         for (String nodeId : digestIds.isEmpty() ? ids : digestIds) {
             final NodeLease held = lastRead.get(nodeId);
-            if (ids.contains(nodeId) && (held == null || held.isExpiredAt(now))) {
+            if (ids.contains(nodeId) && (held == null || held.isExpiredAt(now + refreshAheadMillis()))) {
                 due = true;
                 break;
             }

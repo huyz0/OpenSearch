@@ -271,7 +271,8 @@ unpublished record of every shard is, so a successor reads it without a listing.
   20 seconds. Renewal is most of an idle node's store requests, so 60 s makes half the lease PUTs and reads of 30 s. A
   node that dies without releasing its lease is taken over up to 30 s later than at 30 s; a graceful stop releases at
   once. Forwards still wait at most 30 s, and search nodes still check for a new commit at least every 20 s.
-  Set `30000` for the old behaviour.
+  Set `30000` for the old behaviour. A node judges a peer's renewal time by its own TTL, so when moving a fleet of
+  30 s nodes to this build, pin `30000` for the rolling upgrade and remove the pin once every node runs it.
 
 - **Telling search nodes about a new commit.** A search node that has a shard open checks the shard's register
   for a newer commit every other lease renewal while that is at most 20 seconds, and every renewal past it, so 20
