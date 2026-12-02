@@ -52,7 +52,21 @@ final class DeleteByQueryExecution {
 
     /** What a walk did: documents visited, changed and left alone, conflicts, and the conflict that stopped it, if one did. */
     record Walk(long visited, long changed, long noops, long conflicts, String abortedOn,
-        org.opensearch.index.engine.VersionConflictEngineException conflict, int batches) {
+        org.opensearch.index.engine.VersionConflictEngineException conflict, int batches, boolean cancelled) {
+    }
+
+    /** Whether the caller asked the walk to stop; read before each page, so a cancel stops it within one. */
+    private volatile java.util.function.BooleanSupplier cancelled = () -> false;
+
+    void cancelledBy(java.util.function.BooleanSupplier cancelled) {
+        this.cancelled = cancelled;
+    }
+
+    /** Told once the request is admitted and its index found, before the first page; a refusal before it never calls it. */
+    private volatile Runnable started = () -> {};
+
+    void startedBy(Runnable started) {
+        this.started = started;
     }
 
     DeleteByQueryOutcome doDeleteByQuery(
@@ -78,7 +92,7 @@ final class DeleteByQueryExecution {
             null,
             walk.conflict(),
             walk.batches()
-        );
+        ).cancelled(walk.cancelled());
     }
 
     /**
@@ -104,6 +118,7 @@ final class DeleteByQueryExecution {
             throw new SystemIndexException(index);
         }
         final IndexDescriptor descriptor = routing.describeOnce(index).orElseThrow(() -> new NoSuchIndexException(index));
+        started.run();
         final java.util.Map<String, IndexDescriptor> indices = java.util.Map.of(index, descriptor);
         long visited = 0;
         long deleted = 0;
@@ -134,6 +149,9 @@ final class DeleteByQueryExecution {
                 .filter(org.opensearch.index.query.QueryBuilders.rangeQuery(SEQ_NO).lte(upTo));
             Object[] cursor = null;
             while (visited < maxDocs) {
+                if (cancelled.getAsBoolean()) {
+                    return new Walk(visited, deleted, noops, conflicts, null, null, batches, true);
+                }
                 final var page = new org.opensearch.search.builder.SearchSourceBuilder().query(bounded)
                     .sort(new org.opensearch.search.sort.FieldSortBuilder(SEQ_NO).order(org.opensearch.search.sort.SortOrder.ASC))
                     .size((int) Math.min(DELETE_BY_QUERY_BATCH_SIZE, maxDocs - visited))
@@ -175,7 +193,7 @@ final class DeleteByQueryExecution {
                             // Rewritten -- or already removed -- after the page was read. Left alone, and counted.
                             conflicts++;
                             if (abortOnConflict) {
-                                return new Walk(visited, deleted, noops, conflicts, hit.getId(), e, batches);
+                                return new Walk(visited, deleted, noops, conflicts, hit.getId(), e, batches, false);
                             }
                         }
                     }
@@ -186,7 +204,7 @@ final class DeleteByQueryExecution {
                 }
             }
         }
-        return new Walk(visited, deleted, noops, conflicts, null, null, batches);
+        return new Walk(visited, deleted, noops, conflicts, null, null, batches, false);
     }
 
     private static final String SEQ_NO = org.opensearch.index.mapper.SeqNoFieldMapper.NAME;

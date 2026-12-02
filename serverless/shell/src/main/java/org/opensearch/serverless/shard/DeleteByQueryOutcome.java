@@ -18,6 +18,8 @@ public final class DeleteByQueryOutcome {
     private final String abortedOn;
     private final org.opensearch.index.reindex.BulkByScrollResponse response;
     private final org.opensearch.index.engine.VersionConflictEngineException conflict;
+    /** Whether a caller cancelled the operation before it ended; it then reports what it did until then. */
+    private boolean cancelled;
 
     /**
      * An outcome with no conflicts.
@@ -77,6 +79,17 @@ public final class DeleteByQueryOutcome {
         return response;
     }
 
+    /**
+     * Marks the outcome as one a caller cancelled.
+     *
+     * @param wasCancelled whether it was
+     * @return this outcome
+     */
+    public DeleteByQueryOutcome cancelled(boolean wasCancelled) {
+        this.cancelled = wasCancelled;
+        return this;
+    }
+
     public DeleteByQueryOutcome withResponse(String index, long nanos) {
         final var status = new org.opensearch.index.reindex.BulkByScrollTask.Status(
             null,
@@ -91,7 +104,7 @@ public final class DeleteByQueryOutcome {
             0L,
             org.opensearch.common.unit.TimeValue.ZERO,
             Float.POSITIVE_INFINITY,
-            null,
+            cancelled ? "by user request" : null,
             org.opensearch.common.unit.TimeValue.ZERO
         );
         final java.util.List<org.opensearch.action.bulk.BulkItemResponse.Failure> failures = conflict == null
@@ -104,7 +117,9 @@ public final class DeleteByQueryOutcome {
             java.util.List.of(),
             false
         );
-        return new DeleteByQueryOutcome(matched, deleted, versionConflicts, abortedOn, nativeResponse, conflict, batches);
+        return new DeleteByQueryOutcome(matched, deleted, versionConflicts, abortedOn, nativeResponse, conflict, batches).cancelled(
+            cancelled
+        );
     }
 
     /**

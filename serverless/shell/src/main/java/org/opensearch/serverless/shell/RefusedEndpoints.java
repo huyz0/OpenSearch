@@ -136,14 +136,6 @@ final class RefusedEndpoints {
                     + "did not answer"
             )
         );
-        refuse(
-            controller,
-            new NotImplementedHandler(
-                "/_tasks",
-                "there is no cluster-wide task registry: work here belongs to the node doing it and does not "
-                    + "outlive it, so there is no task to look up by id from anywhere else"
-            )
-        );
 
         // Unimplemented endpoints return 501 with a reason. Without this list only explicitly refused
         // paths did; everything else a normal client reaches for fell through to core's default handler
@@ -347,9 +339,7 @@ final class RefusedEndpoints {
             {
                 "/_snapshot/{repo}/{snapshot}/{index}/_status",
                 "every snapshot here is taken synchronously, so there is no in-progress status to report" },
-            { "/_tasks/_cancel", "there is no cluster-wide task registry" },
-            { "/_tasks/{task_id}", "there is no cluster-wide task registry" },
-            { "/_tasks/{task_id}/_cancel", "there is no cluster-wide task registry" },
+            { "/_tasks/_cancel", "cancel a task by its id, POST /_tasks/{task_id}/_cancel" },
             { "/_list/wlm_stats", "workload management is not part of this surface" },
             {
                 "/{index}/_mapping/field/{fields}",

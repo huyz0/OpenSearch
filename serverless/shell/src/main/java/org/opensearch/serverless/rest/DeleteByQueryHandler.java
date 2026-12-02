@@ -127,17 +127,6 @@ public final class DeleteByQueryHandler extends BaseRestHandler {
                 RestReplies.error(channel, RestStatus.SERVICE_UNAVAILABLE, "no_metadata_plane", "no metadata plane configured")
             );
         }
-        if (waitForCompletion == false) {
-            return channel -> channel.sendResponse(
-                RestReplies.error(
-                    channel,
-                    RestStatus.NOT_IMPLEMENTED,
-                    "unsupported_delete_by_query",
-                    "wait_for_completion=false asks for a task to poll, and there is no cluster-wide task registry here; "
-                        + "the operation runs inline and answers when it is done"
-                )
-            );
-        }
         if (routing != null) {
             return channel -> channel.sendResponse(
                 RestReplies.error(
@@ -173,7 +162,7 @@ public final class DeleteByQueryHandler extends BaseRestHandler {
 
         final QueryBody body;
         if (request.hasContent() == false) {
-            return channel -> run(channel, serving, metadata, index, urlQuery, maxDocs, refresh, abortOnConflict);
+            return channel -> run(channel, serving, metadata, index, urlQuery, maxDocs, refresh, abortOnConflict, waitForCompletion);
         }
         try (
             XContentParser parser = org.opensearch.common.xcontent.XContentType.JSON.xContent()
@@ -212,7 +201,7 @@ public final class DeleteByQueryHandler extends BaseRestHandler {
         }
 
         final QueryBuilder query = urlQuery == null ? body.query() : urlQuery;
-        return channel -> run(channel, serving, metadata, index, query, maxDocs, refresh, abortOnConflict);
+        return channel -> run(channel, serving, metadata, index, query, maxDocs, refresh, abortOnConflict, waitForCompletion);
     }
 
     private void run(
@@ -223,8 +212,13 @@ public final class DeleteByQueryHandler extends BaseRestHandler {
         org.opensearch.index.query.QueryBuilder query,
         long maxDocs,
         boolean refresh,
-        boolean abortOnConflict
-    ) {
+        boolean abortOnConflict,
+        boolean waitForCompletion
+    ) throws IOException {
+        if (waitForCompletion == false) {
+            background(channel, serving, metadata, index, query, maxDocs, refresh, abortOnConflict);
+            return;
+        }
         serving.threadPool().executor(ThreadPool.Names.WRITE).execute(() -> {
             try {
                 final var operations = new ShardOperations(serving, metadata, true);
@@ -240,6 +234,150 @@ public final class DeleteByQueryHandler extends BaseRestHandler {
                 }
             }
         });
+    }
+
+    /**
+     * Runs the operation as a background task and answers with its id once it is admitted; {@code GET /_tasks/{id}} reads the
+     * answer the request would have sent. Off by default, when this answers 501 as it always did.
+     *
+     * <p>A slot is held first, so a node already running its most tasks answers 429 at once. The rest runs off the network
+     * thread, on the generic pool rather than the write pool so that long walks never queue ordinary writes: the action
+     * filters, validation, the system-index refusal and finding the index all happen before the task id is sent, so each of
+     * them is still the request's own answer, and a refused request leaves no task behind.
+     */
+    private void background(
+        org.opensearch.rest.RestChannel channel,
+        NodeContext serving,
+        MetadataPlane metadata,
+        String index,
+        org.opensearch.index.query.QueryBuilder query,
+        long maxDocs,
+        boolean refresh,
+        boolean abortOnConflict
+    ) {
+        if (org.opensearch.serverless.tasks.TaskSettings.BACKGROUND.get(serving.settings()) == false) {
+            sendError(
+                channel,
+                RestStatus.NOT_IMPLEMENTED,
+                "unsupported_delete_by_query",
+                "wait_for_completion=false asks for a task to poll, and background tasks are off on this node "
+                    + "(serverless.tasks.background.enabled); the operation runs inline and answers when it is done"
+            );
+            return;
+        }
+        final org.opensearch.serverless.tasks.BackgroundTasks tasks = TasksHandler.tasks(serving);
+        final org.opensearch.serverless.tasks.BackgroundTask task;
+        try {
+            task = tasks.start(org.opensearch.index.reindex.DeleteByQueryAction.NAME, "delete-by-query [" + index + "]");
+        } catch (org.opensearch.serverless.tasks.BackgroundTasks.TooManyTasks e) {
+            sendError(channel, RestStatus.TOO_MANY_REQUESTS, "too_many_tasks", e.getMessage());
+            return;
+        }
+        try {
+            serving.threadPool()
+                .executor(ThreadPool.Names.GENERIC)
+                .execute(() -> runTask(channel, tasks, task, serving, metadata, index, query, maxDocs, refresh, abortOnConflict));
+        } catch (RuntimeException e) {
+            tasks.discard(task);
+            sendError(channel, RestStatus.SERVICE_UNAVAILABLE, "task_not_started", "the task could not be started: " + e.getMessage());
+        }
+    }
+
+    private void runTask(
+        org.opensearch.rest.RestChannel channel,
+        org.opensearch.serverless.tasks.BackgroundTasks tasks,
+        org.opensearch.serverless.tasks.BackgroundTask task,
+        NodeContext serving,
+        MetadataPlane metadata,
+        String index,
+        org.opensearch.index.query.QueryBuilder query,
+        long maxDocs,
+        boolean refresh,
+        boolean abortOnConflict
+    ) {
+        final java.util.concurrent.atomic.AtomicBoolean admitted = new java.util.concurrent.atomic.AtomicBoolean();
+        try {
+            final var operations = new ShardOperations(serving, metadata, true).cancelledBy(task::isCancelled).startedBy(() -> {
+                admitted.set(true);
+                try (XContentBuilder builder = channel.newBuilder()) {
+                    builder.startObject().field("task", task.taskId()).endObject();
+                    channel.sendResponse(new BytesRestResponse(RestStatus.OK, builder));
+                } catch (IOException e) {
+                    RestReplies.logResponseFailure(logger, "delete_by_query", e);
+                }
+            });
+            final var outcome = operations.deleteByQuery(index, query, maxDocs, refresh, abortOnConflict);
+            if (admitted.get() == false) {
+                // A filter answered without the walk starting, so the answer is the request's own.
+                tasks.discard(task);
+                respond(channel, outcome);
+                return;
+            }
+            final var response = outcome.response();
+            tasks.finish(task, rendered(response, true), () -> {
+                try {
+                    return rendered(response, false);
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            });
+        } catch (Exception | Error e) {
+            if (admitted.get()) {
+                tasks.fail(task, TasksHandler.errorBody(e));
+            } else {
+                tasks.discard(task);
+                if (e instanceof NoSuchIndexException missing) {
+                    sendError(channel, RestStatus.NOT_FOUND, "index_not_found", "no such index: " + missing.index());
+                } else {
+                    try {
+                        channel.sendResponse(RestReplies.failure(channel, e instanceof Exception ex ? ex : new RuntimeException(e)));
+                    } catch (IOException nested) {
+                        RestReplies.logResponseFailure(logger, "delete_by_query", nested);
+                    }
+                }
+            }
+            if (e instanceof Error error) {
+                throw error;
+            }
+        }
+    }
+
+    /** The answer the request would have sent, as JSON; without its failures when {@code withFailures} is false. */
+    private static org.opensearch.core.common.bytes.BytesReference rendered(
+        org.opensearch.index.reindex.BulkByScrollResponse response,
+        boolean withFailures
+    ) throws IOException {
+        final var kept = withFailures
+            ? response
+            : new org.opensearch.index.reindex.BulkByScrollResponse(
+                response.getTook(),
+                response.getStatus(),
+                List.of(),
+                List.of(),
+                response.isTimedOut()
+            );
+        try (XContentBuilder builder = org.opensearch.common.xcontent.XContentFactory.jsonBuilder()) {
+            render(builder, kept, org.opensearch.core.xcontent.ToXContent.EMPTY_PARAMS);
+            return org.opensearch.core.common.bytes.BytesReference.bytes(builder);
+        }
+    }
+
+    /** Writes a by-query answer as core does, with the legacy matched counter. */
+    private static void render(
+        XContentBuilder builder,
+        org.opensearch.index.reindex.BulkByScrollResponse response,
+        org.opensearch.core.xcontent.ToXContent.Params params
+    ) throws IOException {
+        builder.startObject();
+        response.toXContent(
+            builder,
+            new org.opensearch.core.xcontent.ToXContent.DelegatingMapParams(
+                java.util.Map.of("include_created", "false", "include_updated", "false"),
+                params
+            )
+        );
+        builder.field("matched", response.getTotal());
+        builder.endObject();
     }
 
     private static String readUnsupportedSelection(RestRequest request) {
@@ -314,16 +452,7 @@ public final class DeleteByQueryHandler extends BaseRestHandler {
             }
         }
         try (XContentBuilder builder = channel.newBuilder()) {
-            builder.startObject();
-            response.toXContent(
-                builder,
-                new org.opensearch.core.xcontent.ToXContent.DelegatingMapParams(
-                    java.util.Map.of("include_created", "false", "include_updated", "false"),
-                    channel.request()
-                )
-            );
-            builder.field("matched", response.getTotal());
-            builder.endObject();
+            render(builder, response, channel.request());
             channel.sendResponse(new BytesRestResponse(status, builder));
         }
     }
