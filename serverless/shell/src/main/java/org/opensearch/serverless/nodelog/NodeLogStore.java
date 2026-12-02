@@ -283,10 +283,12 @@ public final class NodeLogStore {
      * still returns the lowest fence: returning the barrier would discard the gap and anything the writer landed in it.
      *
      * @param epoch the epoch to close
-     * @param fromOrdinal a slot at or before the first free one
+     * @param fromOrdinal a slot at or before the first free one, every slot below it one the writer used (the lease's
+     *     landed hint)
      * @param fencedBy the node putting the fence
      * @param term the term that node has just won, recorded for diagnosis
-     * @return the lowest fence's ordinal: every slot below it holds one of the writer's blobs
+     * @return the lowest fence at or above {@code fromOrdinal}: every slot from there up to it holds one of the writer's
+     *     blobs
      * @throws IOException if the store fails, or the writer kept taking the next slot
      */
     public long fence(long epoch, long fromOrdinal, String fencedBy, long term) throws IOException {
@@ -297,9 +299,11 @@ public final class NodeLogStore {
         for (int attempt = 0; attempt < FENCE_ATTEMPTS; attempt++) {
             // A fence just below the first free slot closed the epoch already: another successor's. It may be a barrier
             // that successor has not filled below yet, so the end of the writer's blobs is found and the gap filled from
-            // there, sharing the lowest fence rather than returning the barrier.
-            if (slot > 0 && readEntry(epoch, slot - 1).orElse(null) instanceof NodeLogBlob.Fence) {
-                final long start = writerEndBelow(container, Math.min(fromOrdinal, slot - 1), slot - 1);
+            // there, sharing the lowest fence rather than returning the barrier. Only a fence at or above fromOrdinal is
+            // shared: the writer used every slot below it, so a fence there took a slot whose blob was deleted once
+            // published, and it stops nothing.
+            if (slot > fromOrdinal && readEntry(epoch, slot - 1).orElse(null) instanceof NodeLogBlob.Fence) {
+                final long start = writerEndBelow(container, fromOrdinal, slot - 1);
                 return fillBelow(epoch, container, start, slot - 1, fence);
             }
             final long target = slot + gap;
@@ -381,7 +385,8 @@ public final class NodeLogStore {
      * Returns an epoch's first free slot, searching from a slot every slot below which is taken.
      *
      * @param epoch the epoch
-     * @param fromOrdinal a slot at or before the first free one
+     * @param fromOrdinal a slot at or before the first free one, every slot below it one the writer used (the lease's
+     *     landed hint)
      * @return the first free slot
      * @throws IOException if an existence check fails
      */
