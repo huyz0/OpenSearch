@@ -10,9 +10,7 @@ package org.opensearch.serverless.snapshot;
 import org.opensearch.Version;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.blobstore.BlobPath;
-import org.opensearch.common.blobstore.BlobRegister;
 import org.opensearch.common.blobstore.BlobStore;
-import org.opensearch.common.blobstore.ConditionalBlobContainer;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.rest.BytesRestResponse;
@@ -28,7 +26,6 @@ import org.opensearch.serverless.repository.SnapshotPaths;
 import org.opensearch.serverless.repository.SnapshotRecord;
 import org.opensearch.serverless.restcore.RestReplies;
 import org.opensearch.serverless.store.CommitManifest;
-import org.opensearch.serverless.store.SegmentPublisher;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -438,6 +435,9 @@ final class SnapshotOperations {
         boolean waitForCompletion
     ) throws Exception {
         final RestoreOutcome outcome;
+        final NodeContext node = handler.node.get();
+        final BackgroundRestores restores = node == null ? null : node.part(BackgroundRestores.class);
+        final BackgroundRestores background = waitForCompletion == false && restores != null && restores.enabled() ? restores : null;
         try {
             if (SnapshotRequestBodies.readBoolean(body.get("include_global_state"), false)) {
                 // Checked on its own after the body was read and before anything is read or written: the state is configuration
@@ -451,8 +451,17 @@ final class SnapshotOperations {
             outcome = handler.gated(
                 org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotAction.NAME,
                 new org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest(repo, snapshot),
-                () -> restore(metadata, repo, snapshot, body)
+                () -> restore(metadata, repo, snapshot, body, background)
             );
+        } catch (BackgroundRestores.TooManyRestores e) {
+            channel.sendResponse(RestReplies.error(channel, RestStatus.TOO_MANY_REQUESTS, "too_many_restores", e.getMessage()));
+            return;
+        } catch (BackgroundRestores.NotStarted e) {
+            channel.sendResponse(RestReplies.error(channel, RestStatus.SERVICE_UNAVAILABLE, "restore_not_started", e.getMessage()));
+            return;
+        } catch (BackgroundRestores.Draining e) {
+            channel.sendResponse(RestReplies.error(channel, RestStatus.SERVICE_UNAVAILABLE, "node_stopping", e.getMessage()));
+            return;
         } catch (SnapshotHandler.SnapshotMissingException e) {
             channel.sendResponse(RestReplies.error(channel, RestStatus.NOT_FOUND, "snapshot_missing_exception", e.getMessage()));
             return;
@@ -542,6 +551,15 @@ final class SnapshotOperations {
      * gate; everything it throws is caught there, once, after the gate returns.
      */
     RestoreOutcome restore(MetadataPlane metadata, String repo, String snapshot, Map<String, Object> body) throws Exception {
+        return restore(metadata, repo, snapshot, body, null);
+    }
+
+    /**
+     * Restores a snapshot, in the background when {@code background} is given: every check, and each restored index's
+     * descriptor, marked, before this returns; the copy, the unmark, the aliases and the global state on a generic thread.
+     */
+    RestoreOutcome restore(MetadataPlane metadata, String repo, String snapshot, Map<String, Object> body, BackgroundRestores background)
+        throws Exception {
         final Optional<SnapshotRecord> found = metadata.snapshot(repo, snapshot);
         if (found.isEmpty()) {
             throw new SnapshotHandler.SnapshotMissingException(repo, snapshot);
@@ -633,7 +651,9 @@ final class SnapshotOperations {
             }
         }
 
-        final BlobStore blobStore = metadata.blobStore();
+        if (background != null) {
+            return startInBackground(metadata, serving, record, targets, failedShards, aliasPlan, aliasesBefore, globalState, background);
+        }
         // Every target created so far, so a restore that fails part-way removes what it made rather than
         // leaving earlier targets restored and the current one with nothing published behind its name.
         final Map<String, String> created = new LinkedHashMap<>();
@@ -641,65 +661,191 @@ final class SnapshotOperations {
         try {
             for (Map.Entry<String, String> restoring : targets.entrySet()) {
                 final SnapshotRecord.SnapshottedIndex capturedIndex = record.indices().get(restoring.getKey());
-                final String newUuid = UUIDs.randomBase64UUID();
-                // The settings the index had when it was captured, restored with it: the analyzers a mapping
-                // names live there, and a restored index without them could neither index nor search.
-                final org.opensearch.common.settings.Settings settings = SnapshotBlobs.restorableSettings(capturedIndex.settings());
-                IndexDescriptor restoredDescriptor = new IndexDescriptor(
+                final IndexDescriptor restoredDescriptor = RestoreCopy.targetDescriptor(
+                    metadata,
+                    capturedIndex,
                     restoring.getValue(),
-                    newUuid,
-                    capturedIndex.numberOfShards(),
-                    capturedIndex.mapping(),
-                    settings
-                ).createdAt(metadata.clock().getAsLong(), org.opensearch.Version.CURRENT.id);
-                // An index created with a shard mode routes by its unit layout; restored without it, its
-                // documents would be looked for in the wrong units.
-                final org.opensearch.serverless.routing.UnitLayout layout = SnapshotBlobs.layoutOf(capturedIndex.settings());
-                if (layout != null) {
-                    restoredDescriptor = restoredDescriptor.withLayout(layout);
-                }
+                    false
+                );
                 metadata.createIndex(restoredDescriptor);
-                created.put(restoring.getValue(), newUuid);
-                for (Map.Entry<Integer, CommitManifest> shard : capturedIndex.shards().entrySet()) {
-                    final BlobPath sourceBase = record.shallow()
-                        ? RegisterMap.shardData(metadata.basePath(), restoring.getKey(), capturedIndex.uuid(), shard.getKey())
-                        : SnapshotPaths.snapshotShardData(metadata.basePath(), record, restoring.getKey(), shard.getKey());
-                    final BlobPath destBase = RegisterMap.shardData(metadata.basePath(), restoring.getValue(), newUuid, shard.getKey());
-                    final CommitManifest restored = SnapshotBlobs.copyShardBlobs(blobStore, sourceBase, destBase, shard.getValue());
-                    // Entered before the manifest lands, with a digest that rules nothing out: a restored index holds
-                    // documents no writer marked, and an entry a deleted index left under the name would otherwise
-                    // let a search rule the restored documents out -- or leave the index off a pattern's name list.
-                    metadata.rollups()
-                        .widen(
-                            restoring.getValue(),
-                            newUuid,
-                            capturedIndex.numberOfShards(),
-                            shard.getKey(),
-                            org.opensearch.serverless.store.PruningDigest.EMPTY
-                        );
-                    // The manifest lands only if nothing has published on the new index yet. A writer that
-                    // activated the shard between the descriptor's creation and this swap has already
-                    // published a commit of its own, and the restored commit must not be reported as in
-                    // place when it is not.
-                    final var landed = ConditionalBlobContainer.of(blobStore.blobContainer(destBase))
-                        .compareAndSwapRegister(SegmentPublisher.MANIFEST, BlobRegister.ABSENT_GENERATION, restored.toBytes());
-                    if (landed.applied() == false) {
-                        throw new SnapshotHandler.RestoreConflictException(restoring.getValue(), shard.getKey());
-                    }
-                    shardsRestored++;
-                }
+                created.put(restoring.getValue(), restoredDescriptor.uuid());
+                shardsRestored += RestoreCopy.copyIndex(metadata, record, restoring.getKey(), restoredDescriptor, () -> {});
             }
         } catch (Exception e) {
-            for (Map.Entry<String, String> target : created.entrySet()) {
-                try {
-                    metadata.deleteIndex(target.getKey(), target.getValue());
-                } catch (Exception cleanup) {
-                    e.addSuppressed(cleanup);
-                }
-            }
+            RestoreCopy.deleteCreated(metadata, created, e);
             throw e;
         }
-        // After every index is whole, outside the rollback above: nothing applied here ever removes an index.
+        final Finished finished = finish(metadata, serving, aliasPlan, aliasesBefore, globalState);
+        return new RestoreOutcome(
+            targets,
+            shardsRestored + failedShards,
+            failedShards,
+            finished.aliasesRestored(),
+            finished.failedAliases(),
+            finished.truncated(),
+            finished.stateRestored(),
+            finished.failedState()
+        );
+    }
+
+    /**
+     * Takes a slot, creates every restored index marked, so a search or a write is refused 503 rather than seeing a part, and
+     * hands the copy to a generic thread. A name that appears between the check and the create refuses the restore and the
+     * indices created before it are deleted; the slot is given back on every refusal.
+     */
+    private RestoreOutcome startInBackground(
+        MetadataPlane metadata,
+        NodeContext serving,
+        SnapshotRecord record,
+        Map<String, String> targets,
+        int failedShards,
+        SnapshotAliasRestore.Plan aliasPlan,
+        Map<String, org.opensearch.serverless.metadata.DescriptorResolution> aliasesBefore,
+        SnapshotGlobalState.Parsed globalState,
+        BackgroundRestores background
+    ) throws Exception {
+        background.take();
+        final Map<String, String> created = new LinkedHashMap<>();
+        final Map<String, IndexDescriptor> descriptors = new LinkedHashMap<>();
+        boolean handedOff = false;
+        try {
+            for (Map.Entry<String, String> restoring : targets.entrySet()) {
+                final IndexDescriptor marked = RestoreCopy.targetDescriptor(
+                    metadata,
+                    record.indices().get(restoring.getKey()),
+                    restoring.getValue(),
+                    true
+                );
+                metadata.createIndex(marked);
+                created.put(restoring.getValue(), marked.uuid());
+                descriptors.put(restoring.getKey(), marked);
+            }
+            try {
+                serving.threadPool()
+                    .executor(org.opensearch.threadpool.ThreadPool.Names.GENERIC)
+                    .execute(
+                        () -> copyInBackground(
+                            metadata,
+                            serving,
+                            record,
+                            descriptors,
+                            created,
+                            aliasPlan,
+                            aliasesBefore,
+                            globalState,
+                            background
+                        )
+                    );
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                throw new BackgroundRestores.NotStarted(rejected);
+            }
+            handedOff = true;
+        } catch (Exception | Error e) {
+            RestoreCopy.deleteCreated(metadata, created, e);
+            throw e;
+        } finally {
+            if (handedOff == false) {
+                background.release(true);
+            }
+        }
+        int total = failedShards;
+        for (IndexDescriptor descriptor : descriptors.values()) {
+            total += descriptor.numberOfShards();
+        }
+        return new RestoreOutcome(targets, total, failedShards, null, List.of(), List.of(), null, List.of());
+    }
+
+    private void copyInBackground(
+        MetadataPlane metadata,
+        NodeContext serving,
+        SnapshotRecord record,
+        Map<String, IndexDescriptor> descriptors,
+        Map<String, String> created,
+        SnapshotAliasRestore.Plan aliasPlan,
+        Map<String, org.opensearch.serverless.metadata.DescriptorResolution> aliasesBefore,
+        SnapshotGlobalState.Parsed globalState,
+        BackgroundRestores background
+    ) {
+        boolean succeeded = false;
+        // The indices still marked: a failure deletes only these. Once an index is unmarked it serves searches and takes
+        // writes, and nothing after that point removes it, as in a synchronous restore.
+        final Map<String, String> marked = new LinkedHashMap<>(created);
+        try {
+            background.runBeforeCopy();
+            final org.opensearch.common.CheckedRunnable<java.io.IOException> stopIfDraining = () -> {
+                if (background.draining() || Thread.currentThread().isInterrupted()) {
+                    throw new java.io.InterruptedIOException("the node is stopping; the restore stopped between files");
+                }
+            };
+            for (Map.Entry<String, IndexDescriptor> restoring : descriptors.entrySet()) {
+                RestoreCopy.copyIndex(metadata, record, restoring.getKey(), restoring.getValue(), stopIfDraining);
+            }
+            for (IndexDescriptor index : descriptors.values()) {
+                RestoreCopy.unmark(metadata, index);
+                marked.remove(index.name());
+            }
+            succeeded = true;
+        } catch (Exception | Error e) {
+            // Cleared so the deletes below are not refused by an interrupt the node's stop delivered; set again after.
+            final boolean interrupted = Thread.interrupted();
+            RestoreCopy.deleteCreated(metadata, marked, e);
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            LOGGER.warn(
+                () -> new org.apache.logging.log4j.message.ParameterizedMessage(
+                    "background restore of [{}/{}] failed; the indices it left marked {} were deleted",
+                    record.repo(),
+                    record.name(),
+                    marked.keySet()
+                ),
+                e
+            );
+            if (e instanceof VirtualMachineError fatal) {
+                background.release(false);
+                throw fatal;
+            }
+        }
+        if (succeeded) {
+            try {
+                final Finished finished = finish(metadata, serving, aliasPlan, aliasesBefore, globalState);
+                if (finished.failedAliases().isEmpty() == false || finished.failedState().isEmpty() == false) {
+                    LOGGER.warn(
+                        "background restore of [{}/{}] could not add aliases {} or global state {}",
+                        record.repo(),
+                        record.name(),
+                        finished.failedAliases(),
+                        finished.failedState()
+                    );
+                }
+            } catch (Exception e) {
+                succeeded = false;
+                LOGGER.warn(
+                    () -> new org.apache.logging.log4j.message.ParameterizedMessage(
+                        "background restore of [{}/{}] restored its indices but could not apply its aliases or global state",
+                        record.repo(),
+                        record.name()
+                    ),
+                    e
+                );
+            }
+        }
+        background.release(succeeded);
+    }
+
+    /** What the aliases and the global state of a restore added, and what they could not. */
+    private record Finished(Integer aliasesRestored, List<String> failedAliases, List<String> truncated, Integer stateRestored, List<
+        String> failedState) {
+    }
+
+    /** Adds the aliases and the global state after every index is whole: nothing applied here ever removes an index. */
+    private Finished finish(
+        MetadataPlane metadata,
+        NodeContext serving,
+        SnapshotAliasRestore.Plan aliasPlan,
+        Map<String, org.opensearch.serverless.metadata.DescriptorResolution> aliasesBefore,
+        SnapshotGlobalState.Parsed globalState
+    ) throws Exception {
         Integer aliasesRestored = null;
         List<String> failedAliases = List.of();
         List<String> truncated = List.of();
@@ -715,16 +861,7 @@ final class SnapshotOperations {
             stateRestored = restored.applied();
             failedState = restored.failed();
         }
-        return new RestoreOutcome(
-            targets,
-            shardsRestored + failedShards,
-            failedShards,
-            aliasesRestored,
-            failedAliases,
-            truncated,
-            stateRestored,
-            failedState
-        );
+        return new Finished(aliasesRestored, failedAliases, truncated, stateRestored, failedState);
     }
 
     /** The most failure entries one snapshot answer lists; the failed count stays exact. */

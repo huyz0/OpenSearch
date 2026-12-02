@@ -50,4 +50,33 @@ public final class SnapshotSettings {
         false,
         Property.NodeScope
     );
+
+    /**
+     * Whether a restore with {@code wait_for_completion} absent or false answers {@code {"accepted":true}} once every check
+     * before the first write has passed and each restored index exists, marked, and copies on a background thread. Off, every
+     * restore copies before it answers, as before. On, a failure in the copy is no longer the caller's answer: the restored
+     * indices are deleted and the failure is logged, and a node stopped mid-copy leaves the marked index to be deleted.
+     */
+    public static final Setting<Boolean> RESTORE_BACKGROUND = Setting.boolSetting(
+        "serverless.snapshots.restore.background.enabled",
+        false,
+        Property.NodeScope
+    );
+
+    /** The most background restores one node runs at once; one more is refused with a 429. */
+    public static final Setting<Integer> RESTORE_BACKGROUND_MAX = Setting.intSetting(
+        "serverless.snapshots.restore.background.max",
+        2,
+        1,
+        16,
+        Property.NodeScope
+    );
+
+    /** How long a node stopping waits for its background restores to stop between shards and remove what they made. */
+    public static final Setting<org.opensearch.common.unit.TimeValue> RESTORE_BACKGROUND_GRACE = Setting.timeSetting(
+        "serverless.snapshots.restore.background.grace",
+        org.opensearch.common.unit.TimeValue.timeValueSeconds(30),
+        org.opensearch.common.unit.TimeValue.ZERO,
+        Property.NodeScope
+    );
 }

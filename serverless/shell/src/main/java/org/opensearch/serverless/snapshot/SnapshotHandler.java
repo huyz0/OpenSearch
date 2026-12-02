@@ -46,10 +46,10 @@ import java.util.function.Supplier;
  * snapshot's mode requires: a shallow snapshot's source is the original index's own storage, a standard
  * snapshot's source is its own repository-scoped copy.
  *
- * <p><b>Every operation here is synchronous</b>, {@code wait_for_completion} included: this shell has no
- * background task registry to run one asynchronously against, so the work is always done in full before a
- * response is sent, and {@code wait_for_completion=false} only changes which response shape is sent — the
- * caller sees the same outcome either way, sooner than an async caller polling a real cluster would.
+ * <p><b>Every operation here is synchronous</b>, {@code wait_for_completion} included, so the work is done in full before a
+ * response is sent and {@code wait_for_completion=false} only changes which response shape is sent. The one exception is a
+ * restore with {@code serverless.snapshots.restore.background.enabled} on: one that does not wait answers once its checks
+ * pass and its indices exist, marked, and copies in the background ({@link BackgroundRestores}).
  */
 public final class SnapshotHandler extends BaseRestHandler {
 

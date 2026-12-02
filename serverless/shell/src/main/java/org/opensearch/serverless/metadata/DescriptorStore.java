@@ -229,6 +229,21 @@ public final class DescriptorStore {
      * @throws IOException if the register exists but cannot be read or parsed
      */
     public Optional<IndexDescriptor> get(String indexName) throws IOException {
+        return getVersioned(indexName).map(Versioned::descriptor);
+    }
+
+    /** A descriptor and the register generation it was read at. */
+    public record Versioned(IndexDescriptor descriptor, long generation) {
+    }
+
+    /**
+     * Reads a descriptor with its generation, in one register read, for a caller that swaps it next.
+     *
+     * @param indexName the index
+     * @return the descriptor and its generation, or empty if no such index exists
+     * @throws IOException if the register exists but cannot be read or parsed
+     */
+    public Optional<Versioned> getVersioned(String indexName) throws IOException {
         Names.validateIndexOrAlias(indexName);
         final Optional<BlobRegister> register = container.readRegister(RegisterMap.descriptorBlob(indexName));
         if (register.isEmpty()) {
@@ -247,7 +262,7 @@ public final class DescriptorStore {
         // Absent and unreadable are different answers, and conflating them is how a deleted index and a
         // corrupt one become indistinguishable. A parse failure propagates.
         try (InputStream in = register.get().value().streamInput()) {
-            return Optional.of(IndexDescriptor.fromStream(in));
+            return Optional.of(new Versioned(IndexDescriptor.fromStream(in), register.get().generation()));
         }
     }
 
