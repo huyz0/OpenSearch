@@ -128,6 +128,50 @@ public class NodeLogStoreTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * A successor that arrives while another successor's barrier sits above a gap it has not filled yet must not take the
+     * barrier as the end of the log: it fills the gap from the end of the writer's blobs and shares that lowest fence.
+     */
+    public void testASuccessorArrivingUnderAnotherSuccessorsBarrierFillsTheGap() throws Exception {
+        try (CountingBlobStore store = new CountingBlobStore(new FsBlobStore(8192, createTempDir(), false))) {
+            final NodeLogStore log = laidOut(store, 8, 15L);
+            final long fence = log.fence(1L, 0L, "node-3", 9L);
+            assertEquals("the end of the writer's blobs, not the barrier", 8L, fence);
+            assertTrue(log.readEntry(1L, 8L).orElseThrow() instanceof NodeLogBlob.Fence);
+            assertEquals(7L, log.lastHeaderBelow(1L, fence, 0L).orElseThrow().ordinal());
+        }
+    }
+
+    public void testASuccessorAfterTheGapIsFilledSharesTheLowestFence() throws Exception {
+        try (CountingBlobStore store = new CountingBlobStore(new FsBlobStore(8192, createTempDir(), false))) {
+            final NodeLogStore log = laidOut(store, 8, 8L, 15L);
+            store.reset();
+            assertEquals(8L, log.fence(1L, 0L, "node-3", 9L));
+            assertEquals("one conditional PUT, refused by the fence already there", 1L, store.blobWrites());
+            assertTrue("shares the fence rather than adding one", log.readEntry(1L, 9L).isEmpty());
+        }
+    }
+
+    public void testASuccessorUnderTwoBarriersFencesTheEndOfTheWritersBlobs() throws Exception {
+        try (CountingBlobStore store = new CountingBlobStore(new FsBlobStore(8192, createTempDir(), false))) {
+            final NodeLogStore log = laidOut(store, 8, 11L, 15L);
+            assertEquals(8L, log.fence(1L, 0L, "node-3", 9L));
+            assertTrue(log.readEntry(1L, 8L).orElseThrow() instanceof NodeLogBlob.Fence);
+        }
+    }
+
+    /** Writer blobs in slots {@code [0, blobs)} of epoch 1, and another successor's fences at {@code fences}. */
+    private static NodeLogStore laidOut(CountingBlobStore store, int blobs, long... fences) throws Exception {
+        final NodeLogStore log = new NodeLogStore(store, BlobPath.cleanPath(), "node-1");
+        for (long ordinal = 0; ordinal < blobs; ordinal++) {
+            log.append(1L, ordinal, blob(ordinal));
+        }
+        for (long slot : fences) {
+            log.append(1L, slot, NodeLogBlob.encodeFence("node-2", 7L));
+        }
+        return log;
+    }
+
     public void testAFenceRacingTheWriterLandsAfterEverythingTheWriterLanded() throws Exception {
         raceAFenceAgainstTheWriter(1);
     }

@@ -278,7 +278,9 @@ public final class NodeLogStore {
      * so this ends, and the first fence it lands in the gap is where the writer stopped. Every slot below that one is
      * the writer's, which is what {@link #lastHeaderBelow} relies on.
      *
-     * <p>A fence another successor has already placed is shared rather than added to.
+     * <p>A fence another successor has already placed is shared rather than added to. When that fence is a barrier its
+     * successor has not filled below yet, this one finds the end of the writer's blobs and fills the gap itself, so it
+     * still returns the lowest fence: returning the barrier would discard the gap and anything the writer landed in it.
      *
      * @param epoch the epoch to close
      * @param fromOrdinal a slot at or before the first free one
@@ -293,9 +295,12 @@ public final class NodeLogStore {
         long slot = firstFree(container, fromOrdinal);
         long gap = 0;
         for (int attempt = 0; attempt < FENCE_ATTEMPTS; attempt++) {
-            // A fence just below the first free slot closed the epoch already: another successor's, which this one shares.
+            // A fence just below the first free slot closed the epoch already: another successor's. It may be a barrier
+            // that successor has not filled below yet, so the end of the writer's blobs is found and the gap filled from
+            // there, sharing the lowest fence rather than returning the barrier.
             if (slot > 0 && readEntry(epoch, slot - 1).orElse(null) instanceof NodeLogBlob.Fence) {
-                return slot - 1;
+                final long start = writerEndBelow(container, Math.min(fromOrdinal, slot - 1), slot - 1);
+                return fillBelow(epoch, container, start, slot - 1, fence);
             }
             final long target = slot + gap;
             if (tryFence(container, target, fence)) {
@@ -337,6 +342,39 @@ public final class NodeLogStore {
             }
         }
         return barrier;
+    }
+
+    /**
+     * Returns the first slot in {@code [from, below)} that does not hold one of the writer's blobs, or {@code below}.
+     * The writer never skips a slot and stops at the first fence, so its blobs are a prefix and a binary search on
+     * "holds a writer blob" finds their end in a handful of four-byte reads, whatever fences and gaps lie above it.
+     */
+    private static long writerEndBelow(BlobContainer container, long from, long below) throws IOException {
+        long lo = from;
+        long hi = below;
+        while (lo < hi) {
+            final long mid = lo + (hi - lo) / 2;
+            if (holdsWriterBlob(container, mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    private static boolean holdsWriterBlob(BlobContainer container, long slot) throws IOException {
+        final byte[] leading;
+        try {
+            leading = readRange(container, name(slot), 0, Integer.BYTES);
+        } catch (NoSuchFileException missing) {
+            return false;
+        }
+        if (leading.length < Integer.BYTES) {
+            return true;
+        }
+        final int magic = ((leading[0] & 0xFF) << 24) | ((leading[1] & 0xFF) << 16) | ((leading[2] & 0xFF) << 8) | (leading[3] & 0xFF);
+        return magic != NodeLogBlob.FENCE_MAGIC;
     }
 
     /**
