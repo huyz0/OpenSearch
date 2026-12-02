@@ -230,8 +230,15 @@ public class ServerlessQueryTests extends OpenSearchTestCase {
                 "/alpha/_search",
                 "{\"query\":{\"match_all\":{}},\"collapse\":{\"field\":\"tag\"}}"
             );
-            assertEquals("collapse is still refused: " + collapsed.body(), 501, collapsed.status());
-            assertTrue("and named: " + collapsed.body(), collapsed.body().contains("unsupported_search"));
+            assertEquals("collapse is served now, not refused: " + collapsed.body(), 200, collapsed.status());
+            final Response expanded = send(
+                node,
+                "POST",
+                "/alpha/_search",
+                "{\"query\":{\"match_all\":{}},\"collapse\":{\"field\":\"tag\",\"inner_hits\":{\"name\":\"x\"}}}"
+            );
+            assertEquals("expanding its groups is still refused: " + expanded.body(), 501, expanded.status());
+            assertTrue("and named: " + expanded.body(), expanded.body().contains("unsupported_search"));
 
             // Sort was on this list until the merge learned to do it. It is asserted the other way round
             // now, here rather than only in ServerlessSortTests, because this is the test that would

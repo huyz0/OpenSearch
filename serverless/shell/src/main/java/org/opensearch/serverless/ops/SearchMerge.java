@@ -114,6 +114,8 @@ final class SearchMerge {
             List<org.opensearch.action.search.ShardSearchFailure> failures
         ) {
             hits.sort(order(source));
+            hitBytes -= collapse(hits, source);
+            settle(serving);
             final List<SearchHit> page = hits.stream().skip(from).limit(size).collect(java.util.stream.Collectors.toList());
             // In shard order rather than in the order the failures happened to be recorded, so two runs of
             // the same broken search report the same list.
@@ -172,11 +174,15 @@ final class SearchMerge {
                 answer.hits = List.of();
                 if (merged.hits.size() > 2 * window) {
                     merged.hits.sort(order);
-                    final var discarded = merged.hits.subList(window, merged.hits.size());
-                    // Each discarded hit is visited at most once more. Retained large fields and
-                    // aggregation trees are not walked again for every incoming shard.
-                    merged.hitBytes -= ResponseMemory.hits(discarded);
-                    discarded.clear();
+                    // Before the cut, so the window holds groups rather than a group's repeats from other shards.
+                    merged.hitBytes -= collapse(merged.hits, source);
+                    if (merged.hits.size() > window) {
+                        final var discarded = merged.hits.subList(window, merged.hits.size());
+                        // Each discarded hit is visited at most once more. Retained large fields and
+                        // aggregation trees are not walked again for every incoming shard.
+                        merged.hitBytes -= ResponseMemory.hits(discarded);
+                        discarded.clear();
+                    }
                     merged.settle(serving);
                 }
                 absorbInto(merged, answer);
@@ -285,6 +291,37 @@ final class SearchMerge {
             )
         );
     }
+
+    /**
+     * Keeps the first hit of each value of the collapse field in hits sorted in the search's order, as core's merge of
+     * collapsed shard answers does: each shard answered its best hit per value, so the first across shards is the best.
+     * Hits without a value are one group, as they are on a shard. Does nothing for a search that does not collapse.
+     *
+     * @param sorted the hits, in the search's order; repeats are removed in place
+     * @param source the search
+     * @return the bytes of the hits removed
+     */
+    static long collapse(List<SearchHit> sorted, SearchSourceBuilder source) {
+        if (source.collapse() == null) {
+            return 0L;
+        }
+        final String field = source.collapse().getField();
+        final java.util.Set<Object> seen = new java.util.HashSet<>();
+        final List<SearchHit> repeats = new ArrayList<>();
+        sorted.removeIf(hit -> {
+            final var value = hit.field(field);
+            final Object key = value == null || value.getValues().isEmpty() ? NO_VALUE : value.getValue();
+            if (seen.add(key)) {
+                return false;
+            }
+            repeats.add(hit);
+            return true;
+        });
+        return repeats.isEmpty() ? 0L : ResponseMemory.hits(repeats);
+    }
+
+    /** The group of hits without a value of the collapse field. */
+    private static final Object NO_VALUE = new Object();
 
     /**
      * How hits from different shards are ranked against each other.

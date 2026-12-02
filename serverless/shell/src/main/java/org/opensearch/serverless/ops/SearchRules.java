@@ -50,8 +50,9 @@ public final class SearchRules {
      * several shards and having the answers concatenated. An aggregation needs a reduce step this does
      * not have — returning one shard's buckets as if they were the index's would be a number that is
      * wrong and looks right, which is the worst thing this system could hand anybody. A sort needs the
-     * merge to compare sort values rather than scores. {@code search_after} and {@code collapse} need
-     * coordination across shards that does not exist here.
+     * merge to compare sort values rather than scores. {@code search_after} needs coordination across shards that
+     * does not exist here. {@code collapse} is served: each shard collapses, and the merge keeps the first hit of each
+     * value; only its {@code inner_hits} are refused.
      *
      * <p>Cheap to lift later, one at a time, and each will need its own merge and its own test. Until
      * then the honest answer to "can you do this" is no.
@@ -77,8 +78,28 @@ public final class SearchRules {
                     + source.sorts().size();
             }
         }
-        if (source.collapse() != null) {
-            return "collapse is not supported: it would have to be applied across shards, not within one";
+        if (source.collapse() != null && source.collapse().getInnerHits() != null && source.collapse().getInnerHits().isEmpty() == false) {
+            // Each shard collapses and the merge keeps the first hit of each value; expanding a group is a further
+            // search per group, which this does not run.
+            return "inner_hits under collapse is not supported: expanding a group is a further search per group";
+        }
+        if (source.collapse() != null && source.docValueFields() != null) {
+            for (var field : source.docValueFields()) {
+                if (field.field.equals(source.collapse().getField()) && field.format != null) {
+                    // The merge groups on the value each hit carries for the field; a format could make two values
+                    // a shard kept apart read the same.
+                    return "a docvalue_fields format on the collapse field is not supported";
+                }
+            }
+        }
+        if (source.collapse() != null && source.fetchFields() != null) {
+            for (var field : source.fetchFields()) {
+                if (org.opensearch.common.regex.Regex.simpleMatch(field.field, source.collapse().getField())) {
+                    // fields replaces the hit's value of the field with what _source holds, which a normalizer or a
+                    // format can make differ from the value the shard grouped on.
+                    return "fields naming the collapse field is not supported: the merge groups on the value the hit carries";
+                }
+            }
         }
         if (source.suggest() != null) {
             return "suggest is not supported";
