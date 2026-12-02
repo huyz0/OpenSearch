@@ -42,6 +42,8 @@ public final class BulkItem {
     long updateIfPrimaryTerm = 0L;
     /** Whether an update item carries the write its update decided, conditional on the read it was decided on. */
     boolean planned;
+    /** How many times an update item was read and written again after a lost condition. */
+    int retriesSpent;
     long ifSeqNo = org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
     long ifPrimaryTerm = 0L;
     /** Whether what this item writes is pushed to its shard's search nodes, or left to the shard's next commit. */
@@ -69,6 +71,12 @@ public final class BulkItem {
         this.status = status;
         this.errorType = type;
         this.errorReason = reason;
+    }
+
+    /** Lets go of what the item writes once it is answered: the outcome stays for the response, the source does not. */
+    public void dropSource() {
+        operation = operation.withSource("");
+        update = null;
     }
 
     /** Forgets a refusal that applied nothing, so the operation can be sent again. */

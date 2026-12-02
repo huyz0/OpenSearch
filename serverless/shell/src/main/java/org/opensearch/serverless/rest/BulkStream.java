@@ -336,7 +336,7 @@ final class BulkStream extends BaseSubscriber<HttpChunk> {
         final List<BulkItem> items = prefix.items();
         for (BulkItem item : items) {
             // The outcome stays for the response; the source does not.
-            item.operation = item.operation.withSource("");
+            item.dropSource();
         }
         synchronized (this) {
             outcomes.addAll(items);

@@ -36,12 +36,17 @@ import java.util.concurrent.Callable;
  * <p>An update reads before its round writes, so an update of a document an earlier item of the batch also addresses
  * waits for that item: the batch is written in rounds, and such an update starts the next round of its document. A
  * batch with no such update is one round. A lost condition between the read and the write is read and written again,
- * as many times as the item's {@code retry_on_conflict} says.
+ * as many times as the item's {@code retry_on_conflict} says, at most {@link #MAX_RETRIES}, unless a later item of the same
+ * document was written in the same round: retrying then would land the update after it, so the item keeps its 409.
+ *
+ * <p>An update runs no ingest pipeline, its upsert document included; core runs the index's pipelines over an upsert.
  */
 final class BulkUpdates {
 
     /** The most rounds one batch is written in; an update past it is refused, to send again in a later request. */
     static final int MAX_ROUNDS = 8;
+    /** The most times one item is read and written again after a lost condition, whatever its retry_on_conflict asks. */
+    static final int MAX_RETRIES = 16;
 
     private BulkUpdates() {}
 
@@ -58,16 +63,27 @@ final class BulkUpdates {
      * @return the rounds; one when no update follows another item of its document
      */
     static List<List<BulkItem>> rounds(List<BulkItem> items) {
-        final Map<String, Integer> round = new HashMap<>();
-        final List<List<BulkItem>> rounds = new ArrayList<>();
+        final List<BulkItem> open = new ArrayList<>(items.size());
+        boolean updates = false;
         for (BulkItem item : items) {
-            if (item.failed() || item.status != null) {
-                continue;
+            if (item.failed() == false && item.status == null) {
+                open.add(item);
+                updates |= unplanned(item);
             }
+        }
+        if (updates == false) {
+            return open.isEmpty() ? List.of() : List.of(open);
+        }
+        final Map<String, Integer> round = new HashMap<>();
+        final Set<String> refused = new HashSet<>();
+        final List<List<BulkItem>> rounds = new ArrayList<>();
+        for (BulkItem item : open) {
             final String key = key(item);
             final Integer current = round.get(key);
             final int at = current == null ? 0 : (unplanned(item) ? current + 1 : current);
-            if (at >= MAX_ROUNDS) {
+            if (at >= MAX_ROUNDS || refused.contains(key)) {
+                // Every later item of the document too, so one sent again cannot land before one already written.
+                refused.add(key);
                 item.fail(
                     RestStatus.TOO_MANY_REQUESTS,
                     "too_many_updates_of_one_document",
@@ -75,7 +91,8 @@ final class BulkUpdates {
                         + item.operation.id()
                         + "]: more than "
                         + (MAX_ROUNDS - 1)
-                        + " updates of this document follow other writes of it in this request; send the rest in a later request"
+                        + " updates of this document follow other writes of it in this request; send this and the "
+                        + "document's later items in a later request"
                 );
                 continue;
             }
@@ -161,6 +178,59 @@ final class BulkUpdates {
     }
 
     /**
+     * Refuses for back-pressure, as the earlier one was, each item of a round whose document had an item refused so in
+     * an earlier round, so a caller sending the refused items again sends them in batch order.
+     *
+     * @param round the items of one round
+     * @param deferred the documents with an item refused for back-pressure
+     * @return the items of the round still to write
+     */
+    static List<BulkItem> deferring(List<BulkItem> round, Set<String> deferred) {
+        if (deferred.isEmpty()) {
+            return round;
+        }
+        final List<BulkItem> open = new ArrayList<>(round.size());
+        for (BulkItem item : round) {
+            if (deferred.contains(key(item))) {
+                item.fail(
+                    RestStatus.TOO_MANY_REQUESTS,
+                    BulkDispatch.THROTTLED,
+                    "an earlier write of this document was refused for back-pressure"
+                );
+            } else {
+                open.add(item);
+            }
+        }
+        return open;
+    }
+
+    /**
+     * Notes the documents of the items a pass had refused for back-pressure, and makes each such update unplanned
+     * again: when it is sent again it reads its document again, rather than writing what an older read decided.
+     *
+     * @param pass the items of one pass, written
+     * @param deferred the documents with an item refused for back-pressure, added to
+     */
+    static void throttled(List<BulkItem> pass, Set<String> deferred) {
+        for (BulkItem item : pass) {
+            if (BulkDispatch.THROTTLED.equals(item.errorType)) {
+                deferred.add(key(item));
+                if (item.planned) {
+                    unplan(item);
+                }
+            }
+        }
+    }
+
+    private static void unplan(BulkItem item) {
+        item.planned = false;
+        item.operation = item.update;
+        item.ifSeqNo = item.updateIfSeqNo;
+        item.ifPrimaryTerm = item.updateIfPrimaryTerm;
+        item.requireAbsent = false;
+    }
+
+    /**
      * Makes each planned update whose write lost its condition, and that has retries left, an unplanned one again, so
      * it is read and written once more.
      *
@@ -180,17 +250,16 @@ final class BulkUpdates {
             if (item.planned
                 && item.status == RestStatus.CONFLICT
                 && "version_conflict_engine_exception".equals(item.errorType)
-                && item.retryOnConflict > 0) {
+                && item.retryOnConflict > 0
+                && item.retriesSpent < MAX_RETRIES) {
                 item.retryOnConflict--;
+                item.retriesSpent++;
                 item.clearRefusal();
-                item.planned = false;
-                item.operation = item.update;
-                item.ifSeqNo = item.updateIfSeqNo;
-                item.ifPrimaryTerm = item.updateIfPrimaryTerm;
-                item.requireAbsent = false;
-                again.add(0, item);
+                unplan(item);
+                again.add(item);
             }
         }
+        java.util.Collections.reverse(again);
         return again;
     }
 

@@ -181,13 +181,16 @@ public final class BulkDispatch {
     public boolean dispatch(NodeContext serving, List<BulkItem> items, boolean refresh) throws IOException {
         boolean refreshed = refresh;
         // One round unless an update follows another item of its document: it reads what that item wrote.
+        final java.util.Set<String> deferred = new java.util.HashSet<>();
         for (List<BulkItem> round : BulkUpdates.rounds(items)) {
-            List<BulkItem> pass = round;
+            // A document whose earlier item was refused for back-pressure is sent again whole, in order.
+            List<BulkItem> pass = BulkUpdates.deferring(round, deferred);
             while (pass.isEmpty() == false) {
                 BulkUpdates.plan(serving, plane.get(), pass);
                 if (writeGroups(serving, pass, refresh) == false) {
                     refreshed = false;
                 }
+                BulkUpdates.throttled(pass, deferred);
                 pass = BulkUpdates.retries(pass);
             }
         }
