@@ -51,6 +51,21 @@ public final class TaskAnswers {
      * @throws IOException if writing fails
      */
     public static Answer answer(BackgroundTasks tasks, Op op, long number) throws IOException {
+        return answer(tasks, op, number, null);
+    }
+
+    /**
+     * Answers a read or a cancel of one of this node's tasks, a cancel naming the node as core's does.
+     *
+     * @param tasks this node's tasks
+     * @param op what the caller does
+     * @param number the number after the node's id
+     * @param local this node, whose name, addresses and roles a cancel's answer carries; null for its id alone
+     * @return the answer
+     * @throws IOException if writing fails
+     */
+    public static Answer answer(BackgroundTasks tasks, Op op, long number, org.opensearch.cluster.node.DiscoveryNode local)
+        throws IOException {
         final String id = tasks.node() + ":" + number;
         if (op == Op.GET) {
             final Optional<BackgroundTask> task = tasks.get(number);
@@ -67,7 +82,9 @@ public final class TaskAnswers {
             return missing(id, "task [" + id + "] is not running here, so there is nothing to cancel");
         }
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
-            builder.startObject().startObject("nodes").startObject(tasks.node()).startObject("tasks");
+            builder.startObject().startObject("nodes").startObject(tasks.node());
+            node(builder, local);
+            builder.startObject("tasks");
             builder.field(cancelled.get().taskId());
             cancelled.get().describe(builder, tasks.nanos());
             builder.endObject().endObject().endObject().endObject();
@@ -84,17 +101,58 @@ public final class TaskAnswers {
      * @throws IOException if writing fails
      */
     public static Answer list(BackgroundTasks tasks, String[] actions) throws IOException {
+        return list(tasks, actions, false, null);
+    }
+
+    /**
+     * Answers {@code GET /_tasks}: this node's running tasks, those whose action matches when {@code actions} is given, under
+     * the node's name, addresses and roles, each with its status when {@code detailed}.
+     *
+     * @param tasks this node's tasks
+     * @param actions the action names to keep, each exact or ending in {@code *}; empty for all
+     * @param detailed whether each task shows its status
+     * @param local this node; null for its id alone
+     * @return the answer
+     * @throws IOException if writing fails
+     */
+    public static Answer list(BackgroundTasks tasks, String[] actions, boolean detailed, org.opensearch.cluster.node.DiscoveryNode local)
+        throws IOException {
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
-            builder.startObject().startObject("nodes").startObject(tasks.node()).startObject("tasks");
+            builder.startObject().startObject("nodes").startObject(tasks.node());
+            node(builder, local);
+            builder.startObject("tasks");
             final long now = tasks.nanos();
             for (BackgroundTask task : tasks.running()) {
                 if (actions.length == 0 || org.opensearch.common.regex.Regex.simpleMatch(actions, task.action())) {
                     builder.field(task.taskId());
-                    task.describe(builder, now);
+                    task.describe(builder, now, detailed);
                 }
             }
             builder.endObject().endObject().endObject().endObject();
             return new Answer(RestStatus.OK, BytesReference.bytes(builder));
+        }
+    }
+
+    /** Writes the node's name, addresses, roles and attributes, as core's task answers do; nothing for a null node. */
+    private static void node(XContentBuilder builder, org.opensearch.cluster.node.DiscoveryNode local) throws IOException {
+        if (local == null) {
+            return;
+        }
+        builder.field("name", local.getName());
+        builder.field("transport_address", local.getAddress().toString());
+        builder.field("host", local.getHostName());
+        builder.field("ip", local.getAddress());
+        builder.startArray("roles");
+        for (org.opensearch.cluster.node.DiscoveryNodeRole role : local.getRoles()) {
+            builder.value(role.roleName());
+        }
+        builder.endArray();
+        if (local.getAttributes().isEmpty() == false) {
+            builder.startObject("attributes");
+            for (java.util.Map.Entry<String, String> attribute : local.getAttributes().entrySet()) {
+                builder.field(attribute.getKey(), attribute.getValue());
+            }
+            builder.endObject();
         }
     }
 

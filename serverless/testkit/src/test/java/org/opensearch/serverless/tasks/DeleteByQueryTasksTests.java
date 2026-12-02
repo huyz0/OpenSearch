@@ -278,7 +278,7 @@ public class DeleteByQueryTasksTests extends OpenSearchTestCase {
                 metered.byPlace().contains("nobody")
             );
             assertTrue("refused requests left no task behind", org.opensearch.serverless.rest.TasksHandler.tasks(a).running().isEmpty());
-            assertEquals("an unknown parameter is refused", 400, send(a, "GET", "/_tasks?detailed=true", null).status());
+            assertEquals("an unknown parameter is refused", 400, send(a, "GET", "/_tasks?group_by=parents", null).status());
             assertEquals(200, send(a, "GET", "/_tasks?actions=indices:data/write/*", null).status());
             assertEquals("nothing was deleted by a refused request", 30, count(a));
         }

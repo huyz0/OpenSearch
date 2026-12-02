@@ -62,7 +62,7 @@ public final class TaskCalls {
         final BackgroundTasks tasks = router.node.part(BackgroundTasks.class);
         final TaskAnswers.Answer answer = tasks == null || request.node.equals(tasks.node()) == false
             ? TaskAnswers.missing(request.node + ":" + request.number, "this node runs no background tasks")
-            : TaskAnswers.answer(tasks, request.op, request.number);
+            : TaskAnswers.answer(tasks, request.op, request.number, router.node.localNode());
         channel.sendResponse(new Response(answer.status(), answer.body()));
     }
 
