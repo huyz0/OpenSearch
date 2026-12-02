@@ -435,6 +435,17 @@ public final class ShardOperations {
     }
 
     /**
+     * Counts a by-query walk of these operations into {@code progress}, document by document, for a task's status.
+     *
+     * @param progress where to count
+     * @return these operations
+     */
+    public ShardOperations progressTo(org.opensearch.serverless.tasks.TaskProgress progress) {
+        deletes.progressTo(progress);
+        return this;
+    }
+
+    /**
      * Tells {@code started} once a by-query walk of these operations is admitted, validated and has found its index, before
      * its first page: every refusal comes before it.
      *

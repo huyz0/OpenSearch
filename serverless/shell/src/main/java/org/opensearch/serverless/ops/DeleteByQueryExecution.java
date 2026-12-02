@@ -62,6 +62,13 @@ final class DeleteByQueryExecution {
         this.cancelled = cancelled;
     }
 
+    /** Where a walk counts its progress, document by document, for a task's status; null when no task reads it. */
+    private volatile org.opensearch.serverless.tasks.TaskProgress progress;
+
+    void progressTo(org.opensearch.serverless.tasks.TaskProgress progress) {
+        this.progress = progress;
+    }
+
     /** Told once the request is admitted and its index found, before the first page; a refusal before it never calls it. */
     private volatile Runnable started = () -> {};
 
@@ -120,6 +127,7 @@ final class DeleteByQueryExecution {
         final IndexDescriptor descriptor = routing.describeOnce(index).orElseThrow(() -> new NoSuchIndexException(index));
         started.run();
         final java.util.Map<String, IndexDescriptor> indices = java.util.Map.of(index, descriptor);
+        final org.opensearch.serverless.tasks.TaskProgress counted = progress;
         long visited = 0;
         long deleted = 0;
         long noops = 0;
@@ -167,6 +175,9 @@ final class DeleteByQueryExecution {
                     break;
                 }
                 batches = Math.incrementExact(batches);
+                if (counted != null) {
+                    counted.batch();
+                }
                 final boolean lastPageOfShard = hits.size() < page.size() || visited + hits.size() >= maxDocs;
                 long pageBytes = 0L;
                 for (var hit : hits) {
@@ -186,12 +197,21 @@ final class DeleteByQueryExecution {
                         try {
                             if (change.apply(hit.getId(), hit.getSeqNo(), hit.getPrimaryTerm(), isLastOfShard)) {
                                 deleted++;
+                                if (counted != null) {
+                                    counted.deleted();
+                                }
                             } else {
                                 noops++;
+                                if (counted != null) {
+                                    counted.noop();
+                                }
                             }
                         } catch (org.opensearch.index.engine.VersionConflictEngineException e) {
                             // Rewritten -- or already removed -- after the page was read. Left alone, and counted.
                             conflicts++;
+                            if (counted != null) {
+                                counted.conflict();
+                            }
                             if (abortOnConflict) {
                                 return new Walk(visited, deleted, noops, conflicts, hit.getId(), e, batches, false);
                             }

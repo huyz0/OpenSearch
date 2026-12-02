@@ -27,6 +27,7 @@ public final class BackgroundTask {
     private volatile long endNanos;
     private volatile BytesReference response;
     private volatile BytesReference error;
+    private volatile java.util.function.Supplier<? extends org.opensearch.core.xcontent.ToXContentObject> status;
 
     BackgroundTask(String node, long id, String action, String description, long startMillis, long startNanos) {
         this.node = node;
@@ -60,6 +61,15 @@ public final class BackgroundTask {
         cancelled = true;
     }
 
+    /**
+     * Gives the task a status, which a read of it shows: its progress while it runs, its answer's counts once it ends.
+     *
+     * @param status supplies the status at the moment it is read
+     */
+    public void statusFrom(java.util.function.Supplier<? extends org.opensearch.core.xcontent.ToXContentObject> status) {
+        this.status = status;
+    }
+
     /** {@return whether it ended, with an answer or an error} */
     public boolean isCompleted() {
         return completed;
@@ -84,6 +94,11 @@ public final class BackgroundTask {
      * @throws IOException if the builder fails
      */
     public void describe(XContentBuilder builder, long nowNanos) throws IOException {
+        describe(builder, nowNanos, false);
+    }
+
+    /** Writes the task object; a read of one task adds its status, which a listing and a cancel leave out, as core's do. */
+    private void describe(XContentBuilder builder, long nowNanos, boolean withStatus) throws IOException {
         builder.startObject();
         builder.field("node", node);
         builder.field("id", id);
@@ -94,6 +109,11 @@ public final class BackgroundTask {
         builder.field("running_time_in_nanos", (completed ? endNanos : nowNanos) - startNanos);
         builder.field("cancellable", true);
         builder.field("cancelled", cancelled);
+        final java.util.function.Supplier<? extends org.opensearch.core.xcontent.ToXContentObject> current = status;
+        if (withStatus && current != null) {
+            builder.field("status");
+            current.get().toXContent(builder, org.opensearch.core.xcontent.ToXContent.EMPTY_PARAMS);
+        }
         builder.endObject();
     }
 
@@ -112,7 +132,7 @@ public final class BackgroundTask {
         builder.startObject();
         builder.field("completed", done);
         builder.field("task");
-        describe(builder, nowNanos);
+        describe(builder, nowNanos, true);
         if (done && failure != null) {
             builder.rawField("error", failure.streamInput(), org.opensearch.common.xcontent.XContentType.JSON);
         } else if (done && answer != null) {
