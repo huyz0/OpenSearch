@@ -132,13 +132,15 @@ public final class TasksHandler extends BaseRestHandler {
             );
         }
         if (taskId == null) {
-            final var listing = new org.opensearch.action.admin.cluster.node.tasks.list.ListTasksRequest().setActions(actions);
+            final boolean detailed = request.paramAsBoolean("detailed", false);
+            final var listing = new org.opensearch.action.admin.cluster.node.tasks.list.ListTasksRequest().setActions(actions)
+                .setDetailed(detailed);
             return channel -> gatedOffThread(
                 channel,
                 serving,
                 org.opensearch.action.admin.cluster.node.tasks.list.ListTasksAction.NAME,
                 listing,
-                () -> TaskAnswers.list(tasks(serving), actions)
+                () -> TaskAnswers.list(tasks(serving), actions, detailed, serving.localNode())
             );
         }
         final TaskAnswers.Op op = request.method() == RestRequest.Method.POST ? TaskAnswers.Op.CANCEL : TaskAnswers.Op.GET;
@@ -187,7 +189,7 @@ public final class TasksHandler extends BaseRestHandler {
             action,
             described,
             () -> owner.equals(serving.localNode().getId())
-                ? TaskAnswers.answer(tasks(serving), op, number)
+                ? TaskAnswers.answer(tasks(serving), op, number, serving.localNode())
                 : TaskCalls.of(serving).call(owner, op, number)
         );
     }

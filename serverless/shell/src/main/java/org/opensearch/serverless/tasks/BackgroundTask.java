@@ -97,8 +97,16 @@ public final class BackgroundTask {
         describe(builder, nowNanos, false);
     }
 
-    /** Writes the task object; a read of one task adds its status, which a listing and a cancel leave out, as core's do. */
-    private void describe(XContentBuilder builder, long nowNanos, boolean withStatus) throws IOException {
+    /**
+     * Writes the task object, with its status when asked: a read of one task and a detailed listing show it, a plain listing
+     * and a cancel leave it out, as core's do.
+     *
+     * @param builder the builder
+     * @param nowNanos the node's clock now
+     * @param withStatus whether to write the status, when the task has one
+     * @throws IOException if the builder fails
+     */
+    public void describe(XContentBuilder builder, long nowNanos, boolean withStatus) throws IOException {
         builder.startObject();
         builder.field("node", node);
         builder.field("id", id);

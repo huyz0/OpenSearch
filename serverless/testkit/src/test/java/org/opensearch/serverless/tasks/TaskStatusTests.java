@@ -97,11 +97,74 @@ public class TaskStatusTests extends OpenSearchTestCase {
             assertNull("a listing shows no status, as core's without detailed: " + inListing, inListing.get("status"));
 
             final Map<String, Object> cancel = parse(send(a, "POST", "/_tasks/" + task.taskId() + "/_cancel", null).body());
-            assertFalse("a cancel's answer shows no status: " + cancel, cancel.toString().contains("status"));
+            final Map<?, ?> cancelledTask = (Map<?, ?>) ((Map<?, ?>) ((Map<?, ?>) ((Map<?, ?>) cancel.get("nodes")).get(
+                a.localNode().getId()
+            )).get("tasks")).get(task.taskId());
+            assertNotNull(cancel.toString(), cancelledTask);
+            assertFalse("a cancel's answer shows no status: " + cancel, cancelledTask.containsKey("status"));
             final Map<?, ?> after = (Map<?, ?>) ((Map<?, ?>) parse(send(a, "GET", "/_tasks/" + task.taskId(), null).body()).get("task"))
                 .get("status");
             assertEquals("by user request", after.get("canceled"));
         }
+    }
+
+    public void testADetailedListingShowsEachTasksStatusAndTheNodeIsNamed() throws Exception {
+        final MetadataPlane plane = plane();
+        try (ServerlessNode a = joined(new ServerlessNode(nodeSettings("status-detailed")), plane)) {
+            plane.membership().refresh();
+            final BackgroundTasks tasks = TasksHandler.tasks(a);
+            final BackgroundTask task = tasks.start("indices:data/write/delete/byquery", "detailed");
+            final TaskProgress progress = new TaskProgress();
+            task.statusFrom(() -> progress.status(task.isCancelled()));
+            progress.batch();
+            progress.deleted();
+
+            final Response listing = send(a, "GET", "/_tasks?detailed=true", null);
+            assertEquals(listing.body(), 200, listing.status());
+            final Map<?, ?> node = (Map<?, ?>) ((Map<?, ?>) parse(listing.body()).get("nodes")).get(a.localNode().getId());
+            assertNamed(node, a);
+            final Map<?, ?> listed = (Map<?, ?>) ((Map<?, ?>) node.get("tasks")).get(task.taskId());
+            final Map<?, ?> status = (Map<?, ?>) listed.get("status");
+            assertNotNull("detailed shows the status: " + listed, status);
+            assertEquals(1, status.get("deleted"));
+
+            final Map<?, ?> plain = (Map<?, ?>) ((Map<?, ?>) parse(send(a, "GET", "/_tasks?detailed=false", null).body()).get("nodes")).get(
+                a.localNode().getId()
+            );
+            assertNamed(plain, a);
+            assertNull(((Map<?, ?>) ((Map<?, ?>) plain.get("tasks")).get(task.taskId())).get("status"));
+
+            final Map<?, ?> cancelled = (Map<?, ?>) ((Map<?, ?>) parse(
+                send(a, "POST", "/_tasks/" + task.taskId() + "/_cancel", null).body()
+            ).get("nodes")).get(a.localNode().getId());
+            assertNamed(cancelled, a);
+        }
+    }
+
+    public void testARelayedCancelNamesTheNodeThatRunsTheTask() throws Exception {
+        final FsBlobStore shared = new FsBlobStore(8192, createTempDir(), false);
+        final MetadataPlane planeA = new MetadataPlane(shared, BlobPath.cleanPath(), System::currentTimeMillis, TTL);
+        final MetadataPlane planeB = new MetadataPlane(shared, BlobPath.cleanPath(), System::currentTimeMillis, TTL);
+        try (
+            ServerlessNode a = joined(new ServerlessNode(nodeSettings("status-owner")), planeA);
+            ServerlessNode b = joined(new ServerlessNode(nodeSettings("status-relay")), planeB)
+        ) {
+            planeA.membership().refresh();
+            planeB.membership().refresh();
+            final BackgroundTask task = TasksHandler.tasks(a).start("indices:data/write/delete/byquery", "remote");
+            final Response relayed = send(b, "POST", "/_tasks/" + task.taskId() + "/_cancel", null);
+            assertEquals(relayed.body(), 200, relayed.status());
+            assertNamed((Map<?, ?>) ((Map<?, ?>) parse(relayed.body()).get("nodes")).get(a.localNode().getId()), a);
+        }
+    }
+
+    private static void assertNamed(Map<?, ?> node, ServerlessNode expected) {
+        assertNotNull(node);
+        assertEquals(node.toString(), expected.localNode().getName(), node.get("name"));
+        assertEquals(expected.localNode().getAddress().toString(), node.get("transport_address"));
+        assertEquals(expected.localNode().getHostName(), node.get("host"));
+        assertNotNull(node.get("ip"));
+        assertTrue(node.toString(), node.get("roles") instanceof java.util.List);
     }
 
     public void testAnEndedDeleteByQueryShowsItsAnswersCounts() throws Exception {
