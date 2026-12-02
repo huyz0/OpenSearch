@@ -340,7 +340,7 @@ public class BlobLeaseMembershipTests extends OpenSearchTestCase {
         now.addAndGet(TTL / 3 + 1);
         store.reset();
         membership.refresh();
-        assertTrue("the copy runs out within a third of a lifetime, so it is read again", store.registerReads() >= 2);
+        assertEquals("the members index, the digest (absent) and the lease, read again because it runs out soon", 3, store.registerReads());
 
         // At the moment the first copy would have run out, the snapshot holds the renewed one.
         now.addAndGet(TTL / 3);
@@ -349,6 +349,33 @@ public class BlobLeaseMembershipTests extends OpenSearchTestCase {
             "a renewing peer is live in the snapshot without another refresh",
             membership.current().stream().anyMatch(l -> l.nodeId().equals("peer") && l.isExpiredAt(at) == false)
         );
+    }
+
+    /**
+     * A direct read that finds a live lease the snapshot holds a run-out copy of keeps the newer copy, so callers that
+     * start from the snapshot stop reading the lease one call at a time until the next refresh.
+     */
+    public void testAFreshDirectReadReplacesARunOutCopyInTheSnapshot() throws Exception {
+        final AtomicLong now = new AtomicLong(1_000L);
+        final CountingBlobStore store = new CountingBlobStore(new FsBlobStore(1024, createTempDir(), false));
+        final BlobLeaseMembership peer = new BlobLeaseMembership(store.blobContainer(BlobPath.cleanPath()), now::get, TTL);
+        final BlobLeaseMembership membership = new BlobLeaseMembership(store.blobContainer(BlobPath.cleanPath()), now::get, TTL);
+        peer.renew(lease("peer"));
+        membership.refresh();
+        now.addAndGet(TTL / 2);
+        peer.renew(lease("peer"));
+        now.addAndGet(TTL / 2 + 1);
+        final long at = now.get();
+        assertTrue("the snapshot's copy has run out", membership.current().stream().allMatch(l -> l.isExpiredAt(at)));
+
+        store.reset();
+        assertTrue(membership.readAndKeep("peer").isPresent());
+        assertEquals(1, store.registerReads());
+        assertTrue(
+            "the renewed copy is now the snapshot's",
+            membership.current().stream().anyMatch(l -> l.nodeId().equals("peer") && l.isExpiredAt(at) == false)
+        );
+
     }
 
     /**

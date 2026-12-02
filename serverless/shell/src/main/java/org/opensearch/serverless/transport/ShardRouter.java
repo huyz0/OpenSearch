@@ -574,7 +574,7 @@ public final class ShardRouter {
         if (lease.isEmpty() || lease.get().isExpiredAt(metadata.clock().getAsLong())) {
             // Not in the snapshot, or in it with an expiry that has passed: the snapshot may simply be
             // older than the renewal, so the register is what answers, not the copy.
-            lease = metadata.membership().read(nodeId);
+            lease = metadata.membership().readAndKeep(nodeId);
         }
         if (lease.isEmpty()) {
             return Optional.empty();
