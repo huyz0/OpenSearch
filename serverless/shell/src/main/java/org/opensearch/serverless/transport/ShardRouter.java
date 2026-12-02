@@ -574,7 +574,7 @@ public final class ShardRouter {
         if (lease.isEmpty() || lease.get().isExpiredAt(metadata.clock().getAsLong())) {
             // Not in the snapshot, or in it with an expiry that has passed: the snapshot may simply be
             // older than the renewal, so the register is what answers, not the copy.
-            lease = metadata.membership().read(nodeId);
+            lease = metadata.membership().readAndKeep(nodeId);
         }
         if (lease.isEmpty()) {
             return Optional.empty();
@@ -829,7 +829,8 @@ public final class ShardRouter {
      * <p>Bounded by the lease TTL, and that is the principled number rather than a round one: there is no
      * value in waiting longer than the lease, because a peer that has not answered within it is a peer
      * whose lease is lapsing, and the correct move then is to re-read the head rather than keep holding a
-     * thread open.
+     * thread open. Capped at {@link #DEFAULT_FORWARD_TIMEOUT_MILLIS}, the old 30 s lease: past that a forward is
+     * refused and retried, and the transport's replay window, which is this timeout, stays as long as it was.
      *
      * <p>Found by freezing a node with SIGSTOP. Unbounded, a paused owner — a stop-the-world GC, a stuck
      * disk, a suspended container — wedges every writer that routes to it, forever, and takes the whole
@@ -839,7 +840,21 @@ public final class ShardRouter {
      */
     private TimeValue forwardTimeout() {
         final MetadataPlane metadata = plane.get();
-        return TimeValue.timeValueMillis(metadata == null ? DEFAULT_FORWARD_TIMEOUT_MILLIS : Math.max(1_000L, metadata.leaseTtlMillis()));
+        return TimeValue.timeValueMillis(
+            metadata == null ? DEFAULT_FORWARD_TIMEOUT_MILLIS : forwardTimeoutMillis(metadata.leaseTtlMillis())
+        );
+    }
+
+    /**
+     * The forward timeout for a lease TTL: one lease, at least a second, and no longer than the 30 s it was when leases
+     * were 30 s, so a longer lease, chosen to renew less often, neither holds a forwarding thread on a wedged peer longer
+     * nor makes the transport remember nonces longer.
+     *
+     * @param leaseTtlMillis the lease TTL
+     * @return the timeout in milliseconds
+     */
+    public static long forwardTimeoutMillis(long leaseTtlMillis) {
+        return org.opensearch.serverless.node.NodeSettings.forwardWindowMillis(leaseTtlMillis);
     }
 
     /**

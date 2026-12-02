@@ -422,17 +422,17 @@ public final class BlobLeaseMembership implements MembershipSource {
                 // never enrolled is not left out.
                 final Set<String> ids = listedIds();
                 ids.add(nodeId);
-                if (container.createRegisterIfAbsent(MEMBERS, encodeIds(ids)).applied()) {
+                if (container.createRegisterIfAbsent(MEMBERS, MemberIds.encode(ids)).applied()) {
                     return true;
                 }
                 continue;
             }
-            final Set<String> ids = decodeIds(index.get());
+            final Set<String> ids = MemberIds.decode(index.get());
             if (ids.contains(nodeId) && forceSwap == false) {
                 return true;
             }
             ids.add(nodeId);
-            if (container.compareAndSwapRegister(MEMBERS, index.get().generation(), encodeIds(ids)).applied()) {
+            if (container.compareAndSwapRegister(MEMBERS, index.get().generation(), MemberIds.encode(ids)).applied()) {
                 return true;
             }
         }
@@ -453,22 +453,6 @@ public final class BlobLeaseMembership implements MembershipSource {
         final Set<String> ids = new LinkedHashSet<>();
         for (String blobName : container.listBlobsByPrefix(LEASE_PREFIX).keySet()) {
             ids.add(blobName.substring(LEASE_PREFIX.length()));
-        }
-        return ids;
-    }
-
-    private static org.opensearch.core.common.bytes.BytesReference encodeIds(Set<String> ids) {
-        return new org.opensearch.core.common.bytes.BytesArray(
-            String.join("\n", new java.util.TreeSet<>(ids)).getBytes(java.nio.charset.StandardCharsets.UTF_8)
-        );
-    }
-
-    private static Set<String> decodeIds(BlobRegister register) {
-        final Set<String> ids = new LinkedHashSet<>();
-        for (String line : register.value().utf8ToString().split("\n")) {
-            if (line.isBlank() == false) {
-                ids.add(line.trim());
-            }
         }
         return ids;
     }
@@ -558,9 +542,9 @@ public final class BlobLeaseMembership implements MembershipSource {
                 return;
             }
             if (index.isPresent()) {
-                final Set<String> remaining = decodeIds(index.get());
+                final Set<String> remaining = MemberIds.decode(index.get());
                 remaining.remove(nodeId);
-                container.compareAndSwapRegister(MEMBERS, index.get().generation(), encodeIds(remaining));
+                container.compareAndSwapRegister(MEMBERS, index.get().generation(), MemberIds.encode(remaining));
             }
             // Kept while it names epochs of the node's write log with records not yet published: a successor reads them here.
             if (conditionalDeletes.getAsBoolean() && stored.nodeLog().isEmpty()) {
@@ -644,6 +628,28 @@ public final class BlobLeaseMembership implements MembershipSource {
     }
 
     /**
+     * Reads one node's lease as {@link #read} does and, when it is live, keeps it in the snapshot in place of an older
+     * copy, so the next caller that starts from {@link #current()} finds it without a read. Safe as skipping a read is:
+     * an expiry only moves forward, and a revoked lease is never kept.
+     *
+     * @param nodeId the node
+     * @return its lease, or empty if absent or unreadable
+     * @throws IOException if the register cannot be read
+     */
+    public Optional<NodeLease> readAndKeep(String nodeId) throws IOException {
+        final Optional<NodeLease> lease = read(nodeId);
+        lease.filter(l -> l.isExpiredAt(clock.getAsLong()) == false).ifPresent(this::keep);
+        return lease;
+    }
+
+    private synchronized void keep(NodeLease lease) {
+        lastRead.merge(lease.nodeId(), lease, (held, read) -> read.expiresAtMillis() > held.expiresAtMillis() ? read : held);
+        observed = observed.stream()
+            .map(m -> m.nodeId().equals(lease.nodeId()) && m.expiresAtMillis() < lease.expiresAtMillis() ? lease : m)
+            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    /**
      * Lists every node on the members index, live or not: one read.
      *
      * @return the node ids
@@ -651,7 +657,7 @@ public final class BlobLeaseMembership implements MembershipSource {
      */
     public Set<String> enrolledIds() throws IOException {
         final Optional<BlobRegister> index = container.readRegister(MEMBERS);
-        return index.isPresent() ? decodeIds(index.get()) : listedIds();
+        return index.isPresent() ? MemberIds.decode(index.get()) : listedIds();
     }
 
     /**
@@ -737,12 +743,12 @@ public final class BlobLeaseMembership implements MembershipSource {
         final Optional<BlobRegister> index = container.readRegister(MEMBERS);
         final Set<String> ids;
         if (index.isPresent()) {
-            ids = decodeIds(index.get());
+            ids = MemberIds.decode(index.get());
             lastIndexGeneration = index.get().generation();
         } else {
             ids = listedIds();
             try {
-                container.createRegisterIfAbsent(MEMBERS, encodeIds(ids));
+                container.createRegisterIfAbsent(MEMBERS, MemberIds.encode(ids));
             } catch (Exception ignored) {
                 // Another node may be writing it at the same moment; either copy is a full listing.
             }
@@ -772,7 +778,8 @@ public final class BlobLeaseMembership implements MembershipSource {
             // ShardHeadStore reads the lease directly, and so does ShardRouter when it resolves an address
             // to forward to, precisely so that being wrong here costs a retry rather than a shard.
             final NodeLease known = lastRead.get(nodeId);
-            if (writingDigest == false && known != null && known.isExpiredAt(now) == false) {
+            final long ahead = digestIds.contains(nodeId) ? 0L : refreshAheadMillis();
+            if (writingDigest == false && known != null && known.isExpiredAt(now + ahead) == false) {
                 live.add(known);
                 continue;
             }
@@ -821,6 +828,10 @@ public final class BlobLeaseMembership implements MembershipSource {
                     lastRead.remove(nodeId);
                 }
             } catch (IOException e) {
+                if (known != null && known.isExpiredAt(now) == false) {
+                    live.add(known); // read ahead of its stamp, which still holds
+                    continue;
+                }
                 lastRead.remove(nodeId);
                 // A lease being deleted underneath a read is normal, not exceptional. Skipping an
                 // unreadable one is safe: it can only make us believe fewer nodes exist, and nothing
@@ -831,9 +842,9 @@ public final class BlobLeaseMembership implements MembershipSource {
             // The index was read BEFORE the leases were claimed. A renewal that loses to a claim must
             // swap the index even if already listed. If it swaps first our stale index CAS fails; if we
             // swap first it adds itself back. Unchanged renewals pay no extra index I/O.
-            final Set<String> remaining = decodeIds(index.get());
+            final Set<String> remaining = MemberIds.decode(index.get());
             remaining.removeAll(prunable.keySet());
-            if (container.compareAndSwapRegister(MEMBERS, index.get().generation(), encodeIds(remaining)).applied()
+            if (container.compareAndSwapRegister(MEMBERS, index.get().generation(), MemberIds.encode(remaining)).applied()
                 && conditionalDeletes.getAsBoolean()) {
                 for (var entry : prunable.entrySet()) {
                     try {
@@ -902,6 +913,14 @@ public final class BlobLeaseMembership implements MembershipSource {
     }
 
     /**
+     * How far ahead of its stamp a lease this node read itself is read again: the longest gap between refreshes (a
+     * renewal interval plus jitter). Digest copies are not, which would bring back a read per member; the digest is.
+     */
+    private long refreshAheadMillis() {
+        return ttlMillis * 2 / 5;
+    }
+
+    /**
      * Takes from the digest every listed lease later than the copy held. Read only when a lease the last digest held
      * has run out here, since that is when a newer digest saves a read, and at most once a tenth of a lifetime. A node
      * the digest did not name, a new or a dead one, is read directly as before.
@@ -911,7 +930,7 @@ public final class BlobLeaseMembership implements MembershipSource {
         boolean due = false;
         for (String nodeId : digestIds.isEmpty() ? ids : digestIds) {
             final NodeLease held = lastRead.get(nodeId);
-            if (ids.contains(nodeId) && (held == null || held.isExpiredAt(now))) {
+            if (ids.contains(nodeId) && (held == null || held.isExpiredAt(now + refreshAheadMillis()))) {
                 due = true;
                 break;
             }

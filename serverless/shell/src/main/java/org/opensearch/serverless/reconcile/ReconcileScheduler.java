@@ -96,6 +96,26 @@ public final class ReconcileScheduler implements ReconcileSignals, Closeable {
     public static final int READER_REFRESH_EVERY_RENEWALS = 2;
 
     /**
+     * The longest a reader goes between checks that its commit has moved on, when renewals are far enough apart.
+     *
+     * <p>Two renewals at the old 30 s lease. A longer lease spaces renewals out, and checking readers every second
+     * renewal would then let a reader lag twice as far; past this period the readers are checked on every renewal
+     * instead, so the lag and the manifest reads a second stay what they were while the lease costs less.
+     */
+    public static final long READER_REFRESH_MAX_MILLIS = 20_000L;
+
+    /**
+     * How many renewals go by between reader checks at a given renewal interval: {@link #READER_REFRESH_EVERY_RENEWALS},
+     * or every renewal once that many would exceed {@link #READER_REFRESH_MAX_MILLIS}.
+     *
+     * @param renewalMillis the renewal interval
+     * @return renewals between reader checks, at least one
+     */
+    public static int readerRefreshEveryRenewals(long renewalMillis) {
+        return renewalMillis * READER_REFRESH_EVERY_RENEWALS > READER_REFRESH_MAX_MILLIS ? 1 : READER_REFRESH_EVERY_RENEWALS;
+    }
+
+    /**
      * How far either side of the renewal interval each renewal is spread, to keep a co-started fleet
      * from renewing in lockstep.
      */
@@ -537,7 +557,7 @@ public final class ReconcileScheduler implements ReconcileSignals, Closeable {
             }
             // Before its deadline, whether or not the shard publishes again.
             loop.checkpointDue();
-            if (renewals.get() % READER_REFRESH_EVERY_RENEWALS == 0) {
+            if (renewals.get() % readerRefreshEveryRenewals(renewalInterval.millis()) == 0) {
                 try {
                     loop.refreshReaders();
                 } catch (Exception e) {

@@ -346,7 +346,7 @@ public final class ReaderValidation {
             }
         }
         try {
-            return plane.membership().read(nodeId).map(lease -> lease.isExpiredAt(now) == false).orElse(false);
+            return plane.membership().readAndKeep(nodeId).map(lease -> lease.isExpiredAt(now) == false).orElse(false);
         } catch (java.io.IOException e) {
             // Unknown is not live: the check that follows is the safe side.
             return false;

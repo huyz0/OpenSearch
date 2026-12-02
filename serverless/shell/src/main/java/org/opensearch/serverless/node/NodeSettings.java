@@ -22,8 +22,31 @@ import java.util.function.Function;
  */
 public final class NodeSettings implements SettingsProvider {
 
-    /** The default lease TTL: long enough to survive a slow object store, short enough to fail over. */
-    public static final long DEFAULT_LEASE_TTL_MILLIS = 30_000L;
+    /**
+     * The default lease TTL: long enough to survive a slow object store, short enough to fail over.
+     *
+     * <p>Renewal, a third of it, is most of an idle node's store requests, so the lifetime is the lever on that cost: 60 s
+     * renews every 20 s, half the PUTs and lease reads of 30 s. The price is detection: a node that dies without releasing
+     * its lease is taken over up to 30 s later than at 30 s. A graceful stop still releases at once, and takeover is still
+     * by compare-and-swap, so a slower detection never risks a second writer. The Rust nodes of a mixed fleet use the same
+     * default, which matters because a node judges a peer's renewal time by its own TTL.
+     */
+    public static final long DEFAULT_LEASE_TTL_MILLIS = 60_000L;
+
+    /** The longest the forward window gets, whatever the lease TTL: the 30 s it was when leases were 30 s. */
+    public static final long MAX_FORWARD_WINDOW_MILLIS = 30_000L;
+
+    /**
+     * The forward window for a lease TTL: one lease, at least a second, at most {@link #MAX_FORWARD_WINDOW_MILLIS}. It
+     * bounds how long a forward waits, how long the transport remembers a nonce and accepts the previous secret
+     * generation, and so how stale a sender's copy of the secrets may be.
+     *
+     * @param leaseTtlMillis the lease TTL
+     * @return the window in milliseconds
+     */
+    public static long forwardWindowMillis(long leaseTtlMillis) {
+        return Math.min(MAX_FORWARD_WINDOW_MILLIS, Math.max(1_000L, leaseTtlMillis));
+    }
 
     /** The production descriptor refresh interval; see {@link #DESCRIPTOR_REFRESH_INTERVAL_MILLIS}. */
     public static final long DEFAULT_DESCRIPTOR_REFRESH_INTERVAL_MILLIS = 300_000L;

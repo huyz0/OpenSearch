@@ -45,7 +45,7 @@ import java.util.concurrent.TimeUnit;
     S3ClientThreads.class })
 public class FreshnessMeterTests extends OpenSearchTestCase {
 
-    private static final long TTL = org.opensearch.serverless.node.NodeSettings.DEFAULT_LEASE_TTL_MILLIS;
+    private static final long TTL = 30_000L;
     private static final long WINDOW = 250;
     private static final long REQUEST_MILLIS = 20;
     private static final int TAIL_EVERY = 50;

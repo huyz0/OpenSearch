@@ -34,8 +34,8 @@ public final class TransportSecretCache {
     private final Object transportSecretsLock = new Object();
 
     /**
-     * Returns the transport secrets as last read, re-reading the register at most once per lease TTL and
-     * on demand.
+     * Returns the transport secrets as last read, re-reading the register at most once per forward window (one lease,
+     * at most 30 s) and on demand.
      *
      * <p>The bearer used to be read once and kept for the life of the process, so rotating it meant
      * restarting every node. The MAC design ({@code TransportAuthenticator}) verifies under the current
@@ -76,7 +76,10 @@ public final class TransportSecretCache {
     }
 
     private static boolean expiredSecrets(CachedTransportSecrets cached, org.opensearch.serverless.metadata.MetadataPlane plane, long now) {
-        return cached == null || cached.plane() != plane || now < cached.readAt() || now - cached.readAt() > plane.leaseTtlMillis();
+        // A receiver accepts the previous generation for one forward window, so a rotation must be read within that, not
+        // within a lease: the window is the lease capped at 30 s.
+        final long maxAge = NodeSettings.forwardWindowMillis(plane.leaseTtlMillis());
+        return cached == null || cached.plane() != plane || now < cached.readAt() || now - cached.readAt() > maxAge;
     }
 
     /**

@@ -1239,7 +1239,7 @@ shard on average. Head to first write went from 8 s to 2.7-5.3 s at p50.
 **Survivors no longer race each other for a dead node's shards.** Every survivor used to queue the same takeovers in
 the same order, and four of five spent each one on nothing. Raising the shard cap to 600 did not help. Activations
 are now ordered by rendezvous rank, so each survivor takes its own share first. Results:
-- with room on the survivors: kill -9 takeover p50 39 s and p99 58 s, back to Goal 11 and under the 60 s target;
+- with room on the survivors: kill -9 takeover p50 39 s and p99 58 s, back to Goal 11 and under the 60 s target (measured at the 30 s lease; the default is 60 s since, which adds up to 30 s of detection to a crash takeover, so the target holds only with `serverless.lease.ttl_millis: 30000`);
 - SlowDown recovered within the window (71 s) for the first time since Goal 9;
 - with every survivor at the cap: p50 75 s, p99 119 s, because each takeover must first evict a writer.
 
