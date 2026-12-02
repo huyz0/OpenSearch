@@ -399,7 +399,19 @@ public class ServerlessVendorCompatibilityTests extends OpenSearchTestCase {
             );
             assertEquals(settings.body(), 501, settings.status());
             assertTrue(settings.body(), settings.body().contains("index_settings is not supported"));
-            assertEquals(501, send(f.node(), "POST", "/_snapshot/r/s/_restore", "{\"indices\":\"alpha\",\"partial\":true}").status());
+            final Response storage = send(
+                f.node(),
+                "POST",
+                "/_snapshot/r/s/_restore",
+                "{\"indices\":\"alpha\",\"storage_type\":\"remote_snapshot\"}"
+            );
+            assertEquals(storage.body(), 501, storage.status());
+            assertTrue(storage.body(), storage.body().contains("storage_type is not supported"));
+            // partial is read: a restore of the shards a partial take did capture. It passes the key check and
+            // reaches the lookup, which finds no snapshot s here.
+            final Response partial = send(f.node(), "POST", "/_snapshot/r/s/_restore", "{\"indices\":\"alpha\",\"partial\":true}");
+            assertEquals(partial.body(), 404, partial.status());
+            assertTrue(partial.body(), partial.body().contains("snapshot_missing_exception"));
             final Response unknownOnCreate = send(f.node(), "PUT", "/_snapshot/r/s", "{\"indices\":\"alpha\",\"bogus\":1}");
             assertEquals(
                 "an unknown key on create is refused as it is on restore: " + unknownOnCreate.body(),
