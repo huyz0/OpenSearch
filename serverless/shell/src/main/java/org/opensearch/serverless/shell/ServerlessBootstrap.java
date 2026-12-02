@@ -285,6 +285,8 @@ public final class ServerlessBootstrap implements Closeable {
                 scheduler.setJanitorInterval(org.opensearch.common.unit.TimeValue.timeValueMillis(janitorMillis));
             }
             scheduler.start();
+            // Peers learn of this node now rather than at their next membership refresh.
+            org.opensearch.serverless.transport.LeaseAnnounce.of(node).announceInBackground();
 
             logger.info(
                 new org.opensearch.serverless.logging.ServerlessLogMessage(

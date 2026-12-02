@@ -8,6 +8,7 @@
 
 package org.opensearch.serverless.membership;
 
+import java.util.HashSet;
 import java.util.Set;
 
 /**
@@ -30,6 +31,33 @@ public final class MembershipDelta {
     public MembershipDelta(Set<NodeLease> joined, Set<NodeLease> left) {
         this.joined = Set.copyOf(joined);
         this.left = Set.copyOf(left);
+    }
+
+    /**
+     * The delta between two observations, by member rather than by lease: a renewal moves only the expiry, and a lease
+     * compared whole made every renewal a departure and a join of the same live process.
+     *
+     * @param previous what was observed before
+     * @param live what is observed now
+     * @return the members that joined and those that left
+     */
+    public static MembershipDelta between(Set<NodeLease> previous, Set<NodeLease> live) {
+        final Set<Member> liveMembers = new HashSet<>();
+        live.forEach(lease -> liveMembers.add(Member.of(lease)));
+        final Set<Member> previousMembers = new HashSet<>();
+        previous.forEach(lease -> previousMembers.add(Member.of(lease)));
+        final Set<NodeLease> joined = new HashSet<>();
+        live.stream().filter(lease -> previousMembers.contains(Member.of(lease)) == false).forEach(joined::add);
+        final Set<NodeLease> left = new HashSet<>();
+        previous.stream().filter(lease -> liveMembers.contains(Member.of(lease)) == false).forEach(left::add);
+        return new MembershipDelta(joined, left);
+    }
+
+    /** One member as a delta sees it: everything a lease says but when it runs out. */
+    private record Member(String nodeId, String ephemeralId, String address, Set<String> roles, boolean revoked) {
+        static Member of(NodeLease lease) {
+            return new Member(lease.nodeId(), lease.ephemeralId(), lease.address(), lease.roles(), lease.revoked());
+        }
     }
 
     /**
@@ -57,6 +85,17 @@ public final class MembershipDelta {
      */
     public boolean isEmpty() {
         return joined.isEmpty() && left.isEmpty();
+    }
+
+    /**
+     * Tells each listener of this delta, unless it is empty. Called outside the membership's lock.
+     *
+     * @param listeners the listeners
+     */
+    void tell(java.util.List<java.util.function.Consumer<MembershipDelta>> listeners) {
+        if (isEmpty() == false) {
+            listeners.forEach(listener -> listener.accept(this));
+        }
     }
 
     @Override

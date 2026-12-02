@@ -420,7 +420,7 @@ public final class BlobLeaseMembership implements MembershipSource {
             if (index.isEmpty()) {
                 // No index yet: this deployment predates it. Built from a listing, once, so a member that
                 // never enrolled is not left out.
-                final Set<String> ids = listedIds();
+                final Set<String> ids = MemberIds.listed(container);
                 ids.add(nodeId);
                 if (container.createRegisterIfAbsent(MEMBERS, MemberIds.encode(ids)).applied()) {
                     return true;
@@ -447,14 +447,6 @@ public final class BlobLeaseMembership implements MembershipSource {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-    }
-
-    private Set<String> listedIds() throws IOException {
-        final Set<String> ids = new LinkedHashSet<>();
-        for (String blobName : container.listBlobsByPrefix(LEASE_PREFIX).keySet()) {
-            ids.add(blobName.substring(LEASE_PREFIX.length()));
-        }
-        return ids;
     }
 
     /**
@@ -650,6 +642,48 @@ public final class BlobLeaseMembership implements MembershipSource {
     }
 
     /**
+     * Reads the named nodes' leases and puts each live one in the snapshot in place of whatever it held for that node:
+     * how a node a peer announced is seen without a refresh, a restart under the same id included, which a refresh skips
+     * while the old copy is unexpired. One read a node; subscribers hear the change as a refresh would tell it.
+     *
+     * @param nodeIds the nodes
+     * @return how many were read live
+     */
+    public int learn(java.util.Collection<String> nodeIds) {
+        final long now = clock.getAsLong();
+        final java.util.Map<String, NodeLease> read = new java.util.HashMap<>();
+        for (String nodeId : nodeIds) {
+            try {
+                read(nodeId).filter(l -> l.isExpiredAt(now) == false && l.revoked() == false).ifPresent(l -> read.put(nodeId, l));
+            } catch (Exception e) {
+                // Unread is unlearned: the next refresh reads it as it would have.
+            }
+        }
+        // Read outside the lock, which renewal takes; merged inside it, the later expiry winning as in #keep, so a copy
+        // read before a restart never replaces the restarted one.
+        final MembershipDelta delta;
+        synchronized (this) {
+            read.values()
+                .removeIf(
+                    l -> observed.stream().anyMatch(m -> m.nodeId().equals(l.nodeId()) && m.expiresAtMillis() >= l.expiresAtMillis())
+                );
+            final Set<NodeLease> live = new LinkedHashSet<>(read.values());
+            observed.stream().filter(m -> read.containsKey(m.nodeId()) == false).forEach(live::add);
+            lastRead.putAll(read);
+            delta = observe(live);
+        }
+        delta.tell(listeners);
+        return read.size();
+    }
+
+    /** Takes a new snapshot under the lock, and gives what changed, for {@link MembershipDelta#tell} outside it. */
+    private MembershipDelta observe(Set<NodeLease> live) {
+        final MembershipDelta delta = MembershipDelta.between(observed, live);
+        observed = Set.copyOf(live);
+        return delta;
+    }
+
+    /**
      * Lists every node on the members index, live or not: one read.
      *
      * @return the node ids
@@ -657,7 +691,7 @@ public final class BlobLeaseMembership implements MembershipSource {
      */
     public Set<String> enrolledIds() throws IOException {
         final Optional<BlobRegister> index = container.readRegister(MEMBERS);
-        return index.isPresent() ? MemberIds.decode(index.get()) : listedIds();
+        return index.isPresent() ? MemberIds.decode(index.get()) : MemberIds.listed(container);
     }
 
     /**
@@ -695,13 +729,6 @@ public final class BlobLeaseMembership implements MembershipSource {
     /** The lease this node last renewed, which {@link #current} includes while it is unexpired. */
     private volatile NodeLease ownLease;
 
-    /** One member as a delta sees it: everything a lease says but when it runs out. */
-    private record Member(String nodeId, String ephemeralId, String address, Set<String> roles, boolean revoked) {
-        static Member of(NodeLease lease) {
-            return new Member(lease.nodeId(), lease.ephemeralId(), lease.address(), lease.roles(), lease.revoked());
-        }
-    }
-
     /**
      * The members as last refreshed, and this node itself.
      *
@@ -735,6 +762,7 @@ public final class BlobLeaseMembership implements MembershipSource {
     @Override
     public Set<NodeLease> refresh() throws IOException {
         final long now = clock.getAsLong();
+        final Set<NodeLease> before = observed;
         final Set<NodeLease> live = new LinkedHashSet<>();
         final java.util.Map<String, Long> prunable = new java.util.LinkedHashMap<>();
 
@@ -746,7 +774,7 @@ public final class BlobLeaseMembership implements MembershipSource {
             ids = MemberIds.decode(index.get());
             lastIndexGeneration = index.get().generation();
         } else {
-            ids = listedIds();
+            ids = MemberIds.listed(container);
             try {
                 container.createRegisterIfAbsent(MEMBERS, MemberIds.encode(ids));
             } catch (Exception ignored) {
@@ -839,21 +867,7 @@ public final class BlobLeaseMembership implements MembershipSource {
             }
         }
         if (prunable.isEmpty() == false && index.isPresent()) {
-            // The index was read BEFORE the leases were claimed. A renewal that loses to a claim must
-            // swap the index even if already listed. If it swaps first our stale index CAS fails; if we
-            // swap first it adds itself back. Unchanged renewals pay no extra index I/O.
-            final Set<String> remaining = MemberIds.decode(index.get());
-            remaining.removeAll(prunable.keySet());
-            if (container.compareAndSwapRegister(MEMBERS, index.get().generation(), MemberIds.encode(remaining)).applied()
-                && conditionalDeletes.getAsBoolean()) {
-                for (var entry : prunable.entrySet()) {
-                    try {
-                        container.deleteRegisterIfUnchanged(LEASE_PREFIX + entry.getKey(), entry.getValue());
-                    } catch (IOException e) {
-                        // Already unlisted. A retained expired lease costs storage, never recurring reads.
-                    }
-                }
-            }
+            MemberIds.prune(container, index.get(), prunable, conditionalDeletes.getAsBoolean());
         }
         lastRead.keySet().retainAll(ids);
         lastRefreshedAt = now;
@@ -861,33 +875,20 @@ public final class BlobLeaseMembership implements MembershipSource {
             writeDigest(live, now);
         }
 
-        final Set<NodeLease> previous = observed;
-        // By member, not by lease: a renewal moves only the expiry, and a lease compared whole made every renewal read
-        // here a departure and a join of the same live process, about once a lifetime per peer.
-        final Set<Member> liveMembers = new HashSet<>();
-        live.forEach(lease -> liveMembers.add(Member.of(lease)));
-        final Set<Member> previousMembers = new HashSet<>();
-        previous.forEach(lease -> previousMembers.add(Member.of(lease)));
-        final Set<NodeLease> joined = new HashSet<>();
-        for (NodeLease lease : live) {
-            if (previousMembers.contains(Member.of(lease)) == false) {
-                joined.add(lease);
+        // A lease learned while this pass read is newer than anything the pass saw: kept, not dropped as a departure.
+        final MembershipDelta delta;
+        synchronized (this) {
+            for (NodeLease learned : observed) {
+                if (before.contains(learned) == false
+                    && learned.isExpiredAt(now) == false
+                    && live.stream().noneMatch(l -> l.nodeId().equals(learned.nodeId()))) {
+                    live.add(learned);
+                    lastRead.put(learned.nodeId(), learned);
+                }
             }
+            delta = observe(live);
         }
-        final Set<NodeLease> left = new HashSet<>();
-        for (NodeLease lease : previous) {
-            if (liveMembers.contains(Member.of(lease)) == false) {
-                left.add(lease);
-            }
-        }
-        observed = Set.copyOf(live);
-
-        final MembershipDelta delta = new MembershipDelta(joined, left);
-        if (delta.isEmpty() == false) {
-            for (Consumer<MembershipDelta> listener : listeners) {
-                listener.accept(delta);
-            }
-        }
+        delta.tell(listeners);
         return observed;
     }
 

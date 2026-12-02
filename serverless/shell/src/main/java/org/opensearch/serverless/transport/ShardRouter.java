@@ -330,21 +330,7 @@ public final class ShardRouter {
         org.opensearch.core.common.io.stream.Writeable.Reader<T> reader,
         TimeValue timeout
     ) throws IOException {
-        final SendFault fault = sendFault;
-        if (fault != null) {
-            final long delay = fault.delayMillis(action, peer.getId());
-            if (delay < 0) {
-                throw new IOException("[" + action + "] to [" + peer.getId() + "] was lost on purpose");
-            }
-            if (delay > 0) {
-                try {
-                    Thread.sleep(delay);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("interrupted while delaying [" + action + "]", e);
-                }
-            }
-        }
+        applyFault(action, peer.getId());
         final PlainActionFuture<T> future = PlainActionFuture.newFuture();
         sendSignedRequest(
             peer,
@@ -354,6 +340,47 @@ public final class ShardRouter {
             new Handler<>(future, reader, this, peer, action)
         );
         return await(future, timeout, peer, action);
+    }
+
+    /** {@link #send} over a connection the caller opened and closes, not the pooled one to the peer. */
+    <T extends org.opensearch.core.transport.TransportResponse> T send(
+        org.opensearch.transport.Transport.Connection connection,
+        String action,
+        org.opensearch.transport.TransportRequest request,
+        org.opensearch.core.common.io.stream.Writeable.Reader<T> reader,
+        TimeValue timeout
+    ) throws IOException {
+        final DiscoveryNode peer = connection.getNode();
+        applyFault(action, peer.getId());
+        final PlainActionFuture<T> future = PlainActionFuture.newFuture();
+        final var context = transportService.getThreadPool().getThreadContext();
+        try (var ignored = context.newStoredContext(true, java.util.List.of(REQUEST_TO_SIGN))) {
+            context.putTransient(REQUEST_TO_SIGN, request);
+            transportService.sendRequest(
+                connection,
+                action,
+                request,
+                TransportRequestOptions.builder().withTimeout(timeout).build(),
+                new Handler<>(future, reader, this, peer, action)
+            );
+        }
+        return await(future, timeout, peer, action);
+    }
+
+    private void applyFault(String action, String target) throws IOException {
+        final SendFault fault = sendFault;
+        final long delay = fault == null ? 0L : fault.delayMillis(action, target);
+        if (delay < 0) {
+            throw new IOException("[" + action + "] to [" + target + "] was lost on purpose");
+        }
+        if (delay > 0) {
+            try {
+                Thread.sleep(delay);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted while delaying [" + action + "]", e);
+            }
+        }
     }
 
     /** Delays or loses messages this node sends, for tests of what happens when the network does. */
@@ -559,6 +586,42 @@ public final class ShardRouter {
      * @throws IOException if the lease cannot be read
      */
     public Optional<DiscoveryNode> peer(String nodeId, TimeValue timeout) throws IOException {
+        final Optional<DiscoveryNode> described = describe(nodeId);
+        if (described.isEmpty()) {
+            return described;
+        }
+        final DiscoveryNode peer = described.get();
+        if (transportService.nodeConnected(peer) == false) {
+            // Bounded, and the connect is where this actually bites. A frozen process still has an open
+            // listening socket, so TCP succeeds and the transport handshake is what hangs -- for the
+            // default 30 seconds, before a single byte of the write has been sent and before any
+            // per-request timeout can apply. The request timeout below was not enough on its own; this
+            // was found by measuring how long a write to a SIGSTOPped owner took to come back.
+            transportService.connectToNode(
+                peer,
+                new org.opensearch.transport.ConnectionProfile.Builder(
+                    org.opensearch.transport.ConnectionProfile.buildDefaultConnectionProfile(org.opensearch.common.settings.Settings.EMPTY)
+                ).setConnectTimeout(timeout)
+                    .setHandshakeTimeout(timeout)
+                    // Compressed only to a peer in another zone, where every byte is billed; the answer comes back
+                    // compressed too, because a node answers compressed what was asked compressed. Inside a zone the
+                    // bytes are free and the CPU is not.
+                    .setCompressionEnabled(compressCrossZone && pathTo(peer) == ZoneTraffic.Path.CROSS_ZONE)
+                    .build()
+            );
+        }
+        return Optional.of(peer);
+    }
+
+    /**
+     * Describes a peer from its lease without connecting to it: the snapshot's copy, or the register's when the snapshot's
+     * has run out.
+     *
+     * @param nodeId the node
+     * @return the peer, or empty if it has no live lease or an unusable address
+     * @throws IOException if the lease cannot be read
+     */
+    public Optional<DiscoveryNode> describe(String nodeId) throws IOException {
         final MetadataPlane metadata = plane.get();
         if (metadata == null) {
             return Optional.empty();
@@ -600,39 +663,21 @@ public final class ShardRouter {
         // the identity of whoever answers, and a synthesized ephemeral id fails it with
         // "unexpected remote node" -- which reads like the wrong node answered rather than like the
         // caller described it wrongly.
-        final DiscoveryNode peer = new DiscoveryNode(
-            nodeId,
-            nodeId,
-            lease.get().ephemeralId(),
-            address.address().getHostString(),
-            address.getAddress(),
-            address,
-            // The lease's roles, as the node itself advertises them, rather than every built-in role: a
-            // peer that never accepts writer activation should not be described as ingest.
-            NodeComponents.discoveryAttributesFor(lease.get().roles()),
-            NodeComponents.discoveryRolesFor(lease.get().roles()),
-            Version.CURRENT
+        return Optional.of(
+            new DiscoveryNode(
+                nodeId,
+                nodeId,
+                lease.get().ephemeralId(),
+                address.address().getHostString(),
+                address.getAddress(),
+                address,
+                // The lease's roles, as the node itself advertises them, rather than every built-in role: a
+                // peer that never accepts writer activation should not be described as ingest.
+                NodeComponents.discoveryAttributesFor(lease.get().roles()),
+                NodeComponents.discoveryRolesFor(lease.get().roles()),
+                Version.CURRENT
+            )
         );
-        if (transportService.nodeConnected(peer) == false) {
-            // Bounded, and the connect is where this actually bites. A frozen process still has an open
-            // listening socket, so TCP succeeds and the transport handshake is what hangs -- for the
-            // default 30 seconds, before a single byte of the write has been sent and before any
-            // per-request timeout can apply. The request timeout below was not enough on its own; this
-            // was found by measuring how long a write to a SIGSTOPped owner took to come back.
-            transportService.connectToNode(
-                peer,
-                new org.opensearch.transport.ConnectionProfile.Builder(
-                    org.opensearch.transport.ConnectionProfile.buildDefaultConnectionProfile(org.opensearch.common.settings.Settings.EMPTY)
-                ).setConnectTimeout(timeout)
-                    .setHandshakeTimeout(timeout)
-                    // Compressed only to a peer in another zone, where every byte is billed; the answer comes back
-                    // compressed too, because a node answers compressed what was asked compressed. Inside a zone the
-                    // bytes are free and the CPU is not.
-                    .setCompressionEnabled(compressCrossZone && pathTo(peer) == ZoneTraffic.Path.CROSS_ZONE)
-                    .build()
-            );
-        }
-        return Optional.of(peer);
     }
 
     private static TransportAddress parse(String address) throws Exception {

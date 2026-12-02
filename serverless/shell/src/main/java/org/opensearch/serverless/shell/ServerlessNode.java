@@ -97,6 +97,7 @@ public final class ServerlessNode extends NodeContext implements Closeable {
         attach(org.opensearch.serverless.transport.CacheWarmCopy.Answers.class, new org.opensearch.serverless.warm.WarmAnswers(this));
         org.opensearch.serverless.transport.CacheWarmCopy.of(this).registerHandlers();
         org.opensearch.serverless.transport.NewestCommits.of(this).registerHandlers();
+        org.opensearch.serverless.transport.LeaseAnnounce.of(this).registerHandlers();
         router.commitPush().registerHandlers();
         router.tailPush().registerHandlers();
         router.tailOverlays().registerHandlers();
