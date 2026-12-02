@@ -296,16 +296,20 @@ public final class DeleteByQueryHandler extends BaseRestHandler {
         boolean abortOnConflict
     ) {
         final java.util.concurrent.atomic.AtomicBoolean admitted = new java.util.concurrent.atomic.AtomicBoolean();
+        final org.opensearch.serverless.tasks.TaskProgress progress = new org.opensearch.serverless.tasks.TaskProgress();
+        task.statusFrom(() -> progress.status(task.isCancelled()));
         try {
-            final var operations = new ShardOperations(serving, metadata, true).cancelledBy(task::isCancelled).startedBy(() -> {
-                admitted.set(true);
-                try (XContentBuilder builder = channel.newBuilder()) {
-                    builder.startObject().field("task", task.taskId()).endObject();
-                    channel.sendResponse(new BytesRestResponse(RestStatus.OK, builder));
-                } catch (IOException e) {
-                    RestReplies.logResponseFailure(logger, "delete_by_query", e);
-                }
-            });
+            final var operations = new ShardOperations(serving, metadata, true).cancelledBy(task::isCancelled)
+                .progressTo(progress)
+                .startedBy(() -> {
+                    admitted.set(true);
+                    try (XContentBuilder builder = channel.newBuilder()) {
+                        builder.startObject().field("task", task.taskId()).endObject();
+                        channel.sendResponse(new BytesRestResponse(RestStatus.OK, builder));
+                    } catch (IOException e) {
+                        RestReplies.logResponseFailure(logger, "delete_by_query", e);
+                    }
+                });
             final var outcome = operations.deleteByQuery(index, query, maxDocs, refresh, abortOnConflict);
             if (admitted.get() == false) {
                 // A filter answered without the walk starting, so the answer is the request's own.
@@ -314,6 +318,9 @@ public final class DeleteByQueryHandler extends BaseRestHandler {
                 return;
             }
             final var response = outcome.response();
+            // Ended, a read shows the answer's own counts.
+            final var ended = response.getStatus();
+            task.statusFrom(() -> ended);
             tasks.finish(task, rendered(response, true), () -> {
                 try {
                     return rendered(response, false);
