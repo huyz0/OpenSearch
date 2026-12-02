@@ -109,6 +109,11 @@ final class NodeWiring {
         controller.registerHandler(
             guarded.apply(new org.opensearch.serverless.snapshot.RepositoryHandler(() -> node.metadataPlane(), () -> node))
         );
+        // Read here so that a bad bound refuses the node's start rather than its first restore.
+        node.attach(
+            org.opensearch.serverless.snapshot.BackgroundRestores.class,
+            new org.opensearch.serverless.snapshot.BackgroundRestores(node.settings())
+        );
         controller.registerHandler(
             guarded.apply(
                 new org.opensearch.serverless.snapshot.SnapshotHandler(

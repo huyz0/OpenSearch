@@ -96,7 +96,10 @@ final class SnapshotBlobs {
             org.opensearch.cluster.metadata.IndexMetadata.SETTING_CREATION_DATE,
             org.opensearch.cluster.metadata.IndexMetadata.SETTING_INDEX_PROVIDED_NAME,
             org.opensearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_SHARDS,
-            org.opensearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_REPLICAS }) {
+            org.opensearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_REPLICAS,
+            // A snapshot taken while a background restore copied the index carries its mark; restored, it would block
+            // the new index for good.
+            org.opensearch.serverless.cluster.IndexDescriptor.RESTORE_IN_PROGRESS_SETTING }) {
             settings.remove(key);
         }
         return settings.build();
@@ -118,6 +121,17 @@ final class SnapshotBlobs {
      */
     static CommitManifest copyShardBlobs(BlobStore blobStore, BlobPath sourceBase, BlobPath destBase, CommitManifest source)
         throws IOException {
+        return copyShardBlobs(blobStore, sourceBase, destBase, source, () -> {});
+    }
+
+    /** As above, running {@code beforeEachFile} before each file is copied, so a caller can stop between files. */
+    static CommitManifest copyShardBlobs(
+        BlobStore blobStore,
+        BlobPath sourceBase,
+        BlobPath destBase,
+        CommitManifest source,
+        org.opensearch.common.CheckedRunnable<IOException> beforeEachFile
+    ) throws IOException {
         final String destTermDir = SegmentPublisher.termSegment(1L);
         final BlobContainer destContainer = blobStore.blobContainer(destBase.add(destTermDir));
         final Map<String, String> destFiles = new LinkedHashMap<>();
@@ -160,6 +174,7 @@ final class SnapshotBlobs {
             }
         }
         for (var file : source.files().entrySet()) {
+            beforeEachFile.run();
             final String name = file.getKey();
             final org.opensearch.serverless.store.FileLocation location = source.location(name);
             final BlobContainer sourceContainer = blobStore.blobContainer(location.containerPath(sourceBase));

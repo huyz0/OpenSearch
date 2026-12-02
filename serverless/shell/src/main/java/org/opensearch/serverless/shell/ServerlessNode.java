@@ -341,6 +341,13 @@ public final class ServerlessNode extends NodeContext implements Closeable {
         // test plugin holding nothing; a plugin that owns a thread pool leaks it out of every node.
         IOUtils.closeWhileHandlingException(auxTransports);
         IOUtils.closeWhileHandlingException(httpServerTransport);
+        // Background restores stop between shards and remove what they made, while the store is still open.
+        final org.opensearch.serverless.snapshot.BackgroundRestores restores = part(
+            org.opensearch.serverless.snapshot.BackgroundRestores.class
+        );
+        if (restores != null) {
+            restores.drain();
+        }
         pluginIndices().stop();
         pluginClusterSettings().stop();
         // The plugins' lifecycle services before the plugins, the order a classic node stops them in.
