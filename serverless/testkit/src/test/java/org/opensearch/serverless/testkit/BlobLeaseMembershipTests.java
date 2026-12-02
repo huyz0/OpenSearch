@@ -379,6 +379,52 @@ public class BlobLeaseMembershipTests extends OpenSearchTestCase {
     }
 
     /**
+     * A node learned by name is read once and is in the snapshot at once: a joiner nobody had seen, and a restart under
+     * the same id whose old incarnation's copy had not run out, which a refresh would have kept.
+     */
+    public void testALearnedNodeIsReadOnceAndReplacesWhatTheSnapshotHeld() throws Exception {
+        final AtomicLong now = new AtomicLong(1_000L);
+        final CountingBlobStore store = new CountingBlobStore(new FsBlobStore(1024, createTempDir(), false));
+        final BlobLeaseMembership joiner = new BlobLeaseMembership(store.blobContainer(BlobPath.cleanPath()), now::get, TTL);
+        final BlobLeaseMembership membership = new BlobLeaseMembership(store.blobContainer(BlobPath.cleanPath()), now::get, TTL);
+        final List<MembershipDelta> heard = new ArrayList<>();
+        membership.subscribe(heard::add);
+        membership.refresh();
+        joiner.renew(lease("joiner"));
+
+        store.reset();
+        assertEquals(1, membership.learn(List.of("joiner")));
+        assertEquals("one read of the joiner's lease, and nothing else", 1, store.registerReads());
+        assertEquals(1L, store.total());
+        assertTrue(membership.current().stream().anyMatch(l -> l.nodeId().equals("joiner")));
+        assertEquals(1, heard.size());
+        assertEquals(Set.of("joiner"), heard.get(0).joined().stream().map(NodeLease::nodeId).collect(Collectors.toSet()));
+        store.reset();
+        assertTrue("the next refresh does not read it again", membership.refresh().stream().anyMatch(l -> l.nodeId().equals("joiner")));
+        assertEquals("the index alone", 1, store.registerReads());
+
+        // A restart under the same id, while the copy of the old incarnation is still live.
+        now.addAndGet(TTL / 10);
+        final BlobLeaseMembership restarted = new BlobLeaseMembership(store.blobContainer(BlobPath.cleanPath()), now::get, TTL);
+        restarted.renew(new NodeLease("joiner", "joiner-eph-2", "127.0.0.1:9300", Set.of(), 0L));
+        membership.refresh();
+        assertTrue("a refresh keeps the old copy", membership.current().stream().anyMatch(l -> l.ephemeralId().equals("joiner-eph")));
+        heard.clear();
+        assertEquals(1, membership.learn(List.of("joiner")));
+        assertEquals(
+            Set.of("joiner-eph-2"),
+            membership.current().stream().filter(l -> l.nodeId().equals("joiner")).map(NodeLease::ephemeralId).collect(Collectors.toSet())
+        );
+        assertEquals(1, heard.size());
+        assertEquals(Set.of("joiner-eph"), heard.get(0).left().stream().map(NodeLease::ephemeralId).collect(Collectors.toSet()));
+
+        // Nothing there, or nothing live: nothing learned, nothing told.
+        heard.clear();
+        assertEquals(0, membership.learn(List.of("nobody")));
+        assertTrue(heard.isEmpty());
+    }
+
+    /**
      * A node that stops renewing still leaves the snapshot, on the schedule its own lease describes.
      *
      * <p>The saving is that an unexpired lease is not re-read. What must not follow is that a dead node
