@@ -423,6 +423,38 @@ public class ServerlessSchedulerTests extends OpenSearchTestCase {
         assertTrue("one renewal per TTL means a single missed renewal loses the shard", ReconcileScheduler.RENEWALS_PER_TTL >= 3);
     }
 
+    /** With nothing set a lease lives 60 s and is renewed every 20 s: renewal is most of an idle node's requests. */
+    public void testTheDefaultLeaseLivesSixtySecondsAndRenewsEveryTwenty() {
+        final long ttl = org.opensearch.serverless.node.NodeSettings.LEASE_TTL_MILLIS.get(org.opensearch.common.settings.Settings.EMPTY);
+        assertEquals(60_000L, ttl);
+        assertEquals(20_000L, ttl / ReconcileScheduler.RENEWALS_PER_TTL);
+    }
+
+    /**
+     * Readers are checked every second renewal while that stays within 20 s, and every renewal past it, so a longer
+     * lease does not let a reader lag further behind.
+     */
+    public void testReadersAreCheckedAtLeastEveryTwentySeconds() {
+        assertEquals("the old 30 s lease: every second renewal", 2, ReconcileScheduler.readerRefreshEveryRenewals(10_000L));
+        assertEquals("short test leases are unchanged", 2, ReconcileScheduler.readerRefreshEveryRenewals(200L));
+        assertEquals("the 60 s lease: every renewal", 1, ReconcileScheduler.readerRefreshEveryRenewals(20_000L));
+        for (long renewal : new long[] { 1L, 5_000L, 10_000L, 10_001L, 20_000L, 60_000L }) {
+            final long gap = renewal * ReconcileScheduler.readerRefreshEveryRenewals(renewal);
+            assertTrue(
+                "a reader goes at most 20 s or one renewal between checks, got " + gap,
+                gap <= Math.max(ReconcileScheduler.READER_REFRESH_MAX_MILLIS, renewal)
+            );
+        }
+    }
+
+    /** A forward waits one lease, but never longer than 30 s, so the 60 s lease neither wedges threads nor grows the nonce cache. */
+    public void testAForwardWaitsOneLeaseButNoLongerThanThirtySeconds() {
+        assertEquals(1_000L, org.opensearch.serverless.transport.ShardRouter.forwardTimeoutMillis(200L));
+        assertEquals(3_000L, org.opensearch.serverless.transport.ShardRouter.forwardTimeoutMillis(3_000L));
+        assertEquals(30_000L, org.opensearch.serverless.transport.ShardRouter.forwardTimeoutMillis(30_000L));
+        assertEquals(30_000L, org.opensearch.serverless.transport.ShardRouter.forwardTimeoutMillis(60_000L));
+    }
+
     // ---------------------------------------------------------------- activation is a failure
 
     /**

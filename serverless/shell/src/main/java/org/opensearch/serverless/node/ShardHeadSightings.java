@@ -90,7 +90,7 @@ public final class ShardHeadSightings {
     private void pruneRecentHeads(long now) {
         final MetadataPlane plane = metadataPlane.get();
         // The oldest any reader accepts: a lease, or a second where a test runs a shorter one.
-        final long ttl = Math.max(1_000L, plane == null ? 30_000L : plane.leaseTtlMillis());
+        final long ttl = Math.max(1_000L, plane == null ? NodeSettings.DEFAULT_LEASE_TTL_MILLIS : plane.leaseTtlMillis());
         // At most once per lease: a sighting cannot age out faster than that.
         if (recentHeads.size() <= recentHeadsPruneAbove || (recentHeadsPrunedAt != Long.MIN_VALUE && now - recentHeadsPrunedAt < ttl)) {
             return;
