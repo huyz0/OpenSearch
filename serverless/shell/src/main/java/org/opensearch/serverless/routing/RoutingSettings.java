@@ -26,6 +26,9 @@ public final class RoutingSettings implements SettingsProvider {
      */
     public static final Setting<String> SHARD_MODE = Setting.simpleString("index.serverless.shard_mode");
 
+    /** Routing-shard count recorded by the Rust creator of an ordinary index. */
+    public static final String SHARED_ROUTING_SHARDS = "index.serverless.routing.shards";
+
     /** Used by {@link java.util.ServiceLoader}. */
     public RoutingSettings() {}
 

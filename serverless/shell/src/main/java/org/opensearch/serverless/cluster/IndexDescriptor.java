@@ -19,6 +19,7 @@ import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.indices.replication.common.ReplicationType;
+import org.opensearch.serverless.routing.RoutingSettings;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -593,7 +594,7 @@ public final class IndexDescriptor {
         final IndexMetadata.Builder builder = IndexMetadata.builder(name)
             .settings(
                 Settings.builder()
-                    .put(extraSettings)
+                    .put(visibleSettings())
                     .put(IndexMetadata.SETTING_VERSION_CREATED, createdVersionId == 0 ? Version.CURRENT : Version.fromId(createdVersionId))
                     .put(IndexMetadata.SETTING_INDEX_UUID, uuid)
                     .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numberOfShards)
@@ -609,6 +610,10 @@ public final class IndexDescriptor {
                     )
                     .build()
             );
+        final Integer routingShards = extraSettings.getAsInt(RoutingSettings.SHARED_ROUTING_SHARDS, null);
+        if (layout == null && routingShards != null) {
+            builder.setRoutingNumShards(routingShards);
+        }
         if (mapping != null) {
             builder.putMapping(org.opensearch.serverless.schema.MappingSources.metadata(mapping));
         }
@@ -631,6 +636,17 @@ public final class IndexDescriptor {
      */
     public Settings extraSettings() {
         return extraSettings;
+    }
+
+    /**
+     * Settings for core and REST, without the descriptor's internal routing count.
+     *
+     * @return the index settings visible to callers
+     */
+    public Settings visibleSettings() {
+        return extraSettings.hasValue(RoutingSettings.SHARED_ROUTING_SHARDS)
+            ? extraSettings.filter(key -> RoutingSettings.SHARED_ROUTING_SHARDS.equals(key) == false)
+            : extraSettings;
     }
 
     /** The setting a snapshot restore holds on an index until every shard has landed. */

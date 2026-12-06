@@ -97,11 +97,12 @@ final class IndexDescriptorRendering {
         if (descriptor.createdVersionId() != 0) {
             settings.put("version.created", Integer.toString(descriptor.createdVersionId()));
         }
-        for (String key : descriptor.extraSettings().keySet()) {
+        final var visible = descriptor.visibleSettings();
+        for (String key : visible.keySet()) {
             final String bare = key.startsWith(IndexMetadata.INDEX_SETTING_PREFIX)
                 ? key.substring(IndexMetadata.INDEX_SETTING_PREFIX.length())
                 : key;
-            settings.put(bare, descriptor.extraSettings().get(key));
+            settings.put(bare, visible.get(key));
         }
         builder.startObject("settings");
         builder.startObject("index");
