@@ -76,36 +76,59 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
     public void write(final ChannelHandlerContext ctx, final Object msg, final ChannelPromise promise) {
         assert msg instanceof HttpPipelinedResponse : "Invalid message type: " + msg.getClass();
         HttpPipelinedResponse response = (HttpPipelinedResponse) msg;
-        boolean success = false;
+        if (ctx.channel().isActive() == false) {
+            response.releaseBeforeSend();
+            promise.tryFailure(new ClosedChannelException());
+            return;
+        }
+        final List<Tuple<HttpPipelinedResponse, ChannelPromise>> ready;
         try {
-            List<Tuple<HttpPipelinedResponse, ChannelPromise>> readyResponses = aggregator.write(response, promise);
-            for (Tuple<HttpPipelinedResponse, ChannelPromise> readyResponse : readyResponses) {
-                ctx.write(readyResponse.v1().getDelegateRequest(), readyResponse.v2());
-            }
-            success = true;
-        } catch (IllegalStateException e) {
+            ready = aggregator.write(response, promise);
+        } catch (IllegalStateException overflow) {
+            response.releaseBeforeSend();
+            promise.tryFailure(new ClosedChannelException());
             ctx.channel().close();
-        } finally {
-            if (success == false) {
-                promise.setFailure(new ClosedChannelException());
+            return;
+        }
+        for (int i = 0; i < ready.size(); i++) {
+            Tuple<HttpPipelinedResponse, ChannelPromise> next = ready.get(i);
+            if (next.v1().claimForWrite()) {
+                try {
+                    ctx.write(next.v1().getDelegateRequest(), next.v2());
+                } catch (RuntimeException | Error failure) {
+                    // The aggregator already removed the entire batch. Only
+                    // later responses have not been handed to the writer.
+                    discard(ready.subList(i + 1, ready.size()));
+                    ctx.channel().close();
+                    throw failure;
+                }
             }
         }
     }
 
     @Override
     public void close(ChannelHandlerContext ctx, ChannelPromise promise) {
-        List<Tuple<HttpPipelinedResponse, ChannelPromise>> inflightResponses = aggregator.removeAllInflightResponses();
+        discard(aggregator.removeAllInflightResponses());
+        ctx.close(promise);
+    }
 
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+        discard(aggregator.removeAllInflightResponses());
+        ctx.fireChannelInactive();
+    }
+
+    private void discard(List<Tuple<HttpPipelinedResponse, ChannelPromise>> inflightResponses) {
         if (inflightResponses.isEmpty() == false) {
             ClosedChannelException closedChannelException = new ClosedChannelException();
             for (Tuple<HttpPipelinedResponse, ChannelPromise> inflightResponse : inflightResponses) {
                 try {
-                    inflightResponse.v2().setFailure(closedChannelException);
+                    inflightResponse.v1().releaseBeforeSend();
+                    inflightResponse.v2().tryFailure(closedChannelException);
                 } catch (RuntimeException e) {
                     logger.error("unexpected error while releasing pipelined http responses", e);
                 }
             }
         }
-        ctx.close(promise);
     }
 }

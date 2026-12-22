@@ -31,13 +31,16 @@
 
 package org.opensearch.http;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 /**
  * Pipeline responses for http connections
  *
  * @opensearch.internal
  */
-public class HttpPipelinedResponse implements HttpPipelinedMessage, HttpResponse {
+public class HttpPipelinedResponse implements HttpPipelinedMessage, PendingHttpResponse {
 
+    private final AtomicBoolean pending = new AtomicBoolean(true);
     private final int sequence;
     private final HttpResponse delegate;
 
@@ -59,6 +62,18 @@ public class HttpPipelinedResponse implements HttpPipelinedMessage, HttpResponse
     @Override
     public boolean containsHeader(String name) {
         return delegate.containsHeader(name);
+    }
+
+    /** Transfer ownership only once, immediately before the pipeline writes the delegate. */
+    public boolean claimForWrite() {
+        return pending.compareAndSet(true, false);
+    }
+
+    @Override
+    public void releaseBeforeSend() {
+        if (claimForWrite() && delegate instanceof PendingHttpResponse resources) {
+            resources.releaseBeforeSend();
+        }
     }
 
     public HttpResponse getDelegateRequest() {

@@ -34,7 +34,7 @@ package org.opensearch.http.netty4;
 
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.rest.RestStatus;
-import org.opensearch.http.HttpResponse;
+import org.opensearch.http.PendingHttpResponse;
 import org.opensearch.transport.netty4.Netty4Utils;
 
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
@@ -42,7 +42,7 @@ import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 
-public class Netty4HttpResponse extends DefaultFullHttpResponse implements HttpResponse {
+public class Netty4HttpResponse extends DefaultFullHttpResponse implements PendingHttpResponse {
 
     private final HttpHeaders requestHeaders;
 
@@ -59,6 +59,11 @@ public class Netty4HttpResponse extends DefaultFullHttpResponse implements HttpR
     @Override
     public boolean containsHeader(String name) {
         return headers().contains(name);
+    }
+
+    @Override
+    public void releaseBeforeSend() {
+        release();
     }
 
     public HttpHeaders requestHeaders() {

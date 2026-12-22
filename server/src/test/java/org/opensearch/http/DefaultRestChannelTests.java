@@ -372,6 +372,47 @@ public class DefaultRestChannelTests extends OpenSearchTestCase {
         }
     }
 
+    public void testHeaderFailureReleasesPendingPipelinedResponse() {
+        class Pending implements PendingHttpResponse {
+            int releases;
+
+            @Override
+            public void addHeader(String name, String value) {
+                throw new IllegalArgumentException("invalid header");
+            }
+
+            @Override
+            public boolean containsHeader(String name) {
+                return false;
+            }
+
+            @Override
+            public void releaseBeforeSend() {
+                releases++;
+            }
+        }
+        Pending pending = new Pending();
+        HttpRequest http = new TestHttpRequest(HttpRequest.HttpVersion.HTTP_1_1, RestRequest.Method.GET, "/") {
+            @Override
+            public HttpResponse createResponse(RestStatus status, BytesReference content) {
+                return new HttpPipelinedResponse(1, pending);
+            }
+        };
+        RestRequest request = RestRequest.request(xContentRegistry(), http, httpChannel);
+        DefaultRestChannel channel = new DefaultRestChannel(
+            httpChannel,
+            http,
+            request,
+            bigArrays,
+            HttpHandlingSettings.fromSettings(Settings.EMPTY),
+            threadPool.getThreadContext(),
+            CorsHandler.fromSettings(Settings.EMPTY),
+            null
+        );
+        expectThrows(IllegalArgumentException.class, () -> channel.sendResponse(new TestRestResponse(RestStatus.OK, BytesArray.EMPTY)));
+        assertEquals(1, pending.releases);
+    }
+
     public void testCloseOnException() {
         final boolean close = randomBoolean();
         final HttpRequest.HttpVersion httpVersion = close ? HttpRequest.HttpVersion.HTTP_1_0 : HttpRequest.HttpVersion.HTTP_1_1;

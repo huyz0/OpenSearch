@@ -262,8 +262,13 @@ public class Netty4HttpRequest implements HttpRequest {
     @Override
     public Netty4HttpResponse createResponse(RestStatus status, BytesReference content) {
         final Netty4HttpResponse response = new Netty4HttpResponse(request.headers(), request.protocolVersion(), status, content);
-        responseHeadersFactory.headers(protocolVersion()).forEach(response::addHeader);
-        return response;
+        try {
+            responseHeadersFactory.headers(protocolVersion()).forEach(response::addHeader);
+            return response;
+        } catch (RuntimeException | Error failure) {
+            response.releaseBeforeSend();
+            throw failure;
+        }
     }
 
     @Override

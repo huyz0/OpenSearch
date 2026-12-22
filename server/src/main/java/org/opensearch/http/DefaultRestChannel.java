@@ -124,6 +124,7 @@ class DefaultRestChannel extends AbstractRestChannel implements RestChannel {
             toClose.add(() -> CloseableChannel.closeChannel(httpChannel));
         }
 
+        PendingHttpResponse pending = null;
         boolean success = false;
         String opaque = null;
         String contentLength = null;
@@ -145,6 +146,9 @@ class DefaultRestChannel extends AbstractRestChannel implements RestChannel {
 
             final HttpResponse httpResponse = httpRequest.createResponse(restResponse.status(), finalContent);
 
+            if (httpResponse instanceof PendingHttpResponse resources) {
+                pending = resources;
+            }
             corsHandler.setCorsResponseHeaders(httpRequest, httpResponse);
 
             opaque = request.header(X_OPAQUE_ID);
@@ -175,11 +179,19 @@ class DefaultRestChannel extends AbstractRestChannel implements RestChannel {
             }
 
             ActionListener<Void> listener = ActionListener.wrap(() -> Releasables.close(toClose));
+            // The transport takes ownership on entry, including asynchronous failures.
+            pending = null;
             httpChannel.sendResponse(httpResponse, listener);
             success = true;
         } finally {
             if (success == false) {
-                Releasables.close(toClose);
+                try {
+                    if (pending != null) {
+                        pending.releaseBeforeSend();
+                    }
+                } finally {
+                    Releasables.close(toClose);
+                }
             }
             if (tracerLog != null) {
                 tracerLog.traceResponse(restResponse, httpChannel, contentLength, opaque, request.getRequestId(), success);

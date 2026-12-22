@@ -36,6 +36,7 @@ import org.opensearch.common.Nullable;
 import org.opensearch.common.concurrent.CompletableContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.http.HttpChannel;
+import org.opensearch.http.HttpPipelinedResponse;
 import org.opensearch.http.HttpResponse;
 import org.opensearch.transport.netty4.Netty4TcpChannel;
 
@@ -48,6 +49,7 @@ import java.util.Optional;
 import java.util.function.Function;
 
 import io.netty.channel.Channel;
+import io.netty.channel.ChannelPromise;
 import io.netty.channel.ChannelPipeline;
 import io.netty.util.AttributeKey;
 
@@ -83,7 +85,23 @@ public class Netty4HttpChannel implements HttpChannel {
 
     @Override
     public void sendResponse(HttpResponse response, ActionListener<Void> listener) {
-        channel.writeAndFlush(response, Netty4TcpChannel.addPromise(listener, channel));
+        if (response instanceof HttpPipelinedResponse pipelined) {
+            try {
+                ChannelPromise promise = Netty4TcpChannel.addPromise(listener, channel);
+                // Scheduling can fail before the outbound handler sees the wrapper.
+                promise.addListener(future -> {
+                    if (future.isSuccess() == false) {
+                        pipelined.releaseBeforeSend();
+                    }
+                });
+                channel.writeAndFlush(response, promise);
+            } catch (RuntimeException | Error failure) {
+                pipelined.releaseBeforeSend();
+                throw failure;
+            }
+        } else {
+            channel.writeAndFlush(response, Netty4TcpChannel.addPromise(listener, channel));
+        }
     }
 
     @Override
