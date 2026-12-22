@@ -63,7 +63,7 @@ import static io.netty.channel.internal.ChannelUtils.MAX_BYTES_PER_GATHERING_WRI
 
 /**
  * This class is adapted from {@link NioSocketChannel} class in the Netty project. It overrides the channel
- * read/write behavior to ensure that the bytes are always copied to a thread-local direct bytes buffer. This
+ * read/write behavior to stage heap bytes in a thread-local direct buffer. Large direct writes can bypass this. This
  * happens BEFORE the call to the Java {@link SocketChannel} is issued.
  * <p>
  * The purpose of this class is to allow the disabling of netty direct buffer pooling while allowing us to
@@ -108,6 +108,18 @@ public class CopyBytesSocketChannel extends Netty4NioSocketChannel {
 
             if (nioBufferCnt == 0) {// We have something else beside ByteBuffers to write so fallback to normal writes.
                 writeSpinCount -= doWrite0(in);
+            } else if (canGatherDirect(nioBuffers, nioBufferCnt)) {
+                // Gathering writes advance the original NIO positions, including on a partial write.
+                // Do not also call setWrittenBytes here. The outbound queue owns all views until removal.
+                int attempted = Math.toIntExact(in.nioBufferSize());
+                int written = Math.toIntExact(javaChannel().write(nioBuffers, 0, nioBufferCnt));
+                if (written == 0) {
+                    incompleteWrite(true);
+                    return;
+                }
+                adjustMaxBytesPerGatheringWrite(attempted, written, maxBytesPerGatheringWrite);
+                in.removeBytes(written);
+                --writeSpinCount;
             } else {
                 // Zero length buffers are not added to nioBuffers by ChannelOutboundBuffer, so there is no need
                 // to check if the total size of all the buffers is non-zero.
@@ -173,6 +185,23 @@ public class CopyBytesSocketChannel extends Netty4NioSocketChannel {
         } else if (attempted > MAX_BYTES_PER_GATHERING_WRITE_ATTEMPTED_LOW_THRESHOLD && written < attempted >>> 1) {
             writeConfig.setMaxBytesPerGatheringWrite(attempted >>> 1);
         }
+    }
+
+    // Permit a small HTTP header alongside direct payloads. Bound any JDK temporary heap-to-direct staging.
+    static boolean canGatherDirect(ByteBuffer[] buffers, int count) {
+        int heap = 0;
+        boolean largeDirect = false;
+        for (int i = 0; i < count; i++) {
+            ByteBuffer b = buffers[i];
+            if (b.isDirect()) {
+                largeDirect |= b.remaining() >= 8192;
+            } else if (b.remaining() > 4096 - heap) {
+                return false;
+            } else {
+                heap += b.remaining();
+            }
+        }
+        return largeDirect;
     }
 
     private static void copyBytes(ByteBuffer[] source, int nioBufferCnt, ByteBuffer destination) {

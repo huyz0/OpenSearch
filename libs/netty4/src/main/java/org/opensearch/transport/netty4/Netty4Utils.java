@@ -14,6 +14,7 @@ import org.opensearch.common.Booleans;
 import org.opensearch.common.concurrent.CompletableContext;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.common.bytes.DirectResponseBytes;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -25,6 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.buffer.UnpooledByteBufAllocator;
 import io.netty.channel.ChannelFuture;
 import io.netty.util.NettyRuntime;
 
@@ -81,6 +83,34 @@ public final class Netty4Utils {
     public static ByteBuf toByteBuf(final BytesReference reference) {
         if (reference.length() == 0) {
             return Unpooled.EMPTY_BUFFER;
+        }
+        if (reference instanceof DirectResponseBytes body) {
+            body.retainTransport();
+            CompositeByteBuf result;
+            try {
+                result = new CompositeByteBuf(UnpooledByteBufAllocator.DEFAULT, true, body.componentCount()) {
+                    @Override
+                    protected void deallocate() {
+                        try {
+                            super.deallocate();
+                        } finally {
+                            body.releaseTransport();
+                        }
+                    }
+                };
+            } catch (Throwable failure) {
+                body.releaseTransport();
+                throw failure;
+            }
+            try {
+                for (int i = 0; i < body.componentCount(); i++) {
+                    result.addComponent(true, Unpooled.wrappedBuffer(body.component(i)));
+                }
+                return result;
+            } catch (Throwable failure) {
+                result.release();
+                throw failure;
+            }
         }
         final BytesRefIterator iterator = reference.iterator();
         // usually we have one, two, or three components from the header, the message, and a buffer
