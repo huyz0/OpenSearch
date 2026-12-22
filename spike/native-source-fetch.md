@@ -100,3 +100,6 @@ stock comparison. For the one-copy comparison select heap and spike at size
 as described in the earlier report. JFR requires the jcmd tool and the
 target JVM's attach permissions.
 
+The zero-copy claim applies to the source payload from the owned Rust result
+through the eligible socket write. It does not cover the storage decoder or
+eliminate the operating system’s transfer into kernel buffers.
