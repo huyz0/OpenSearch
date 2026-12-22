@@ -69,6 +69,7 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.BigArrays;
 import org.opensearch.common.util.concurrent.ConcurrentCollections;
 import org.opensearch.common.util.concurrent.ConcurrentMapLong;
+import org.opensearch.common.util.concurrent.QueueResizableOpenSearchThreadPoolExecutor;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.breaker.CircuitBreaker;
@@ -86,12 +87,14 @@ import org.opensearch.index.engine.Engine;
 import org.opensearch.index.mapper.DerivedFieldResolver;
 import org.opensearch.index.mapper.DerivedFieldResolverFactory;
 import org.opensearch.index.query.InnerHitContextBuilder;
+import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.index.query.MatchNoneQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryCoordinatorContext;
 import org.opensearch.index.query.QueryRewriteContext;
 import org.opensearch.index.query.QueryShardContext;
+import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.Rewriteable;
 import org.opensearch.index.search.QueryStringQueryParser;
 import org.opensearch.index.shard.IndexEventListener;
@@ -473,6 +476,24 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     public static final int DEFAULT_SIZE = 10;
     public static final int DEFAULT_FROM = 0;
 
+    /** Opt-in bound on speculative hit loads across all shards of a first-page search. */
+    public static final Setting<Integer> LOCAL_QUERY_FETCH_MAX_DOCS = Setting.intSetting(
+        "search.local_query_fetch.max_docs",
+        0,
+        0,
+        200,
+        Property.NodeScope
+    );
+    /** Maximum first-page hits for exact local fetch. Takes precedence over speculative fetch. */
+    public static final Setting<Integer> LOCAL_EXACT_FETCH_MAX_DOCS = Setting.intSetting(
+        "search.local_exact_fetch.max_docs",
+        0,
+        0,
+        200,
+        Property.NodeScope
+    );
+    private final int localExactFetchMaxDocs;
+    private final int localQueryFetchMaxDocs;
     private final ThreadPool threadPool;
 
     private final ClusterService clusterService;
@@ -543,6 +564,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         WorkloadGroupService workloadGroupService
     ) {
         Settings settings = clusterService.getSettings();
+        this.localExactFetchMaxDocs = LOCAL_EXACT_FETCH_MAX_DOCS.get(settings);
+        this.localQueryFetchMaxDocs = LOCAL_QUERY_FETCH_MAX_DOCS.get(settings);
         this.threadPool = threadPool;
         this.clusterService = clusterService;
         this.indicesService = indicesService;
@@ -854,9 +877,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                     }
                 }
                 // fork the execution in the search thread pool
+                Executor queryExecutor = getExecutor(executorName, shard);
                 runAsync(
-                    getExecutor(executorName, shard),
-                    () -> executeQueryPhase(orig, task, keepStatesInContext, isStreamSearch, listener),
+                    queryExecutor,
+                    () -> executeQueryPhase(orig, task, keepStatesInContext, isStreamSearch, listener, queryExecutor),
                     listener
                 );
             }
@@ -877,7 +901,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     private <T> void runAsync(Executor executor, CheckedSupplier<T, Exception> executable, ActionListener<T> listener) {
-        executor.execute(ActionRunnable.supply(listener, executable::get));
+        executor.execute(ActionRunnable.supply(listener, executable));
     }
 
     private SearchPhaseResult executeQueryPhase(
@@ -885,7 +909,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         SearchShardTask task,
         boolean keepStatesInContext,
         boolean isStreamSearch,
-        ActionListener<SearchPhaseResult> listener
+        ActionListener<SearchPhaseResult> listener,
+        Executor queryExecutor
     ) throws Exception {
         final ReaderContext readerContext = createOrGetReaderContext(request, keepStatesInContext);
         try (
@@ -904,7 +929,17 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 }
                 afterQueryTime = executor.success();
             }
-            if (request.numberOfShards() == 1) {
+            boolean exact = localExactFetchMaxDocs > 0;
+            boolean eligible = (exact || localQueryFetchMaxDocs > 0)
+                && request.localFetchAllowed()
+                && "direct".equals(task.getType())
+                && isStreamSearch == false
+                && keepStatesInContext == false
+                && readerContext.singleSession()
+                && context.isCancelled() == false
+                && context.from() == 0
+                && canFetchLocally(request, context.size(), exact ? localExactFetchMaxDocs : localQueryFetchMaxDocs, exact);
+            if (request.numberOfShards() == 1 || (eligible && exact == false)) {
                 return executeFetchPhase(readerContext, context, afterQueryTime);
             } else {
                 // Pass the rescoreDocIds to the queryResult to send them the coordinating node and receive them back in the fetch phase.
@@ -912,6 +947,18 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 final RescoreDocIds rescoreDocIds = context.rescoreDocIds();
                 context.queryResult().setRescoreDocIds(rescoreDocIds);
                 readerContext.setRescoreDocIds(rescoreDocIds);
+                if (eligible && exact && context.queryResult().hasSearchContext()) {
+                    // Only the reader created by this query can be relinquished, never a supplied ID.
+                    ShardSearchContextId ownedId = readerContext.id();
+                    context.queryResult().setLocalRelease(() -> freeReaderContext(ownedId));
+                    if (queryExecutor == threadPool.executor(Names.SEARCH)) {
+                        context.queryResult().recordLocalWorker(queryExecutor);
+                        if (allowDerivedField && task.getParentTaskId().isSet() && context.queryResult().searchTimedOut() == false
+                            && context instanceof DefaultSearchContext local) {
+                            local.rememberFetchQuery();
+                        }
+                    }
+                }
                 return context.queryResult();
             }
         } catch (Exception e) {
@@ -928,6 +975,67 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         } finally {
             taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
         }
+    }
+
+    static boolean canFetchLocally(ShardSearchRequest request, int size, int maxDocs) {
+        // With no offset or reranking the global top hits select a prefix of each shard's hits.
+        return canFetchLocally(request, size, maxDocs, false);
+    }
+
+    static boolean canFetchLocally(ShardSearchRequest request, int size, int maxDocs, boolean exact) {
+        int shards = request.numberOfShards();
+        SearchSourceBuilder source = request.source();
+        if (shards < 2 || size <= 0 || size > (exact ? maxDocs : maxDocs / shards) || request.searchType() != SearchType.QUERY_THEN_FETCH
+            || request.getClusterAlias() != null || request.readerId() != null || request.scroll() != null || source == null) {
+            return false;
+        }
+        return source.from() <= 0
+            && simpleHitQuery(source.query())
+            && source.postFilter() == null
+            && source.getDerivedFieldsObject() == null
+            && source.getDerivedFields() == null
+            && source.sorts() == null
+            && source.searchAfter() == null
+            && source.slice() == null
+            && source.pointInTimeBuilder() == null
+            && source.rescores() == null
+            && source.collapse() == null
+            && source.aggregations() == null
+            && source.suggest() == null
+            && source.highlighter() == null
+            && source.storedFields() == null
+            && source.docValueFields() == null
+            && source.fetchFields() == null
+            && source.scriptFields() == null
+            && source.ext().isEmpty()
+            && source.pipeline() == null
+            && source.searchPipelineSource() == null
+            && source.profile() == false
+            && Boolean.TRUE.equals(source.explain()) == false;
+    }
+
+    // Avoid speculative execution of scripts, inner hits or custom query fetch work.
+    private static boolean simpleHitQuery(QueryBuilder query) {
+        if (query == null) {
+            return true;
+        }
+        if (query.queryName() != null) {
+            return false;
+        }
+        if (query.getClass() == BoolQueryBuilder.class) {
+            BoolQueryBuilder bool = (BoolQueryBuilder) query;
+            return simpleClauses(bool.must()) && simpleClauses(bool.filter()) && simpleClauses(bool.should()) && simpleClauses(bool.mustNot());
+        }
+        return query.getClass() == TermQueryBuilder.class || query.getClass() == MatchAllQueryBuilder.class;
+    }
+
+    private static boolean simpleClauses(List<QueryBuilder> clauses) {
+        for (QueryBuilder clause : clauses) {
+            if (clause.getClass() == BoolQueryBuilder.class || simpleHitQuery(clause) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private QueryFetchSearchResult executeFetchPhase(ReaderContext reader, SearchContext context, long afterQueryTime) {
@@ -1078,7 +1186,14 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         final ReaderContext readerContext = findReaderContext(request.contextId(), request);
         final ShardSearchRequest shardSearchRequest = readerContext.getShardSearchRequest(request.getShardSearchRequest());
         final Releasable markAsUsed = readerContext.markAsUsed(getKeepAlive(shardSearchRequest));
-        runAsync(getExecutor(executorName, readerContext.indexShard()), () -> {
+        Executor fetchExecutor = getExecutor(executorName, readerContext.indexShard());
+        if (localExactFetchMaxDocs > 0 && request.onDispatchWorker(fetchExecutor)
+            && fetchExecutor == threadPool.executor(Names.SEARCH) && "direct".equals(task.getType())
+            && readerContext.singleSession() && request.docIdsSize() <= localExactFetchMaxDocs
+            && fetchExecutor instanceof QueueResizableOpenSearchThreadPoolExecutor pool && pool.isShutdown() == false) {
+            fetchExecutor = pool::runOnCurrentWorker;
+        }
+        runAsync(fetchExecutor, () -> {
             try (SearchContext searchContext = createContext(readerContext, shardSearchRequest, task, false)) {
                 if (request.lastEmittedDoc() != null) {
                     searchContext.scrollContext().lastEmittedDoc = request.lastEmittedDoc();
@@ -1319,7 +1434,16 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         boolean includeAggregations,
         boolean isStreamSearch
     ) throws IOException {
-        final DefaultSearchContext context = createSearchContext(readerContext, request, defaultSearchTimeout, false, isStreamSearch);
+        // The normal fetch handler has already validated the reader. Always create a new
+        // context through the fetch-time searcher wrapper, even for a prepared query.
+        ShardSearchRequest.FetchQuery prepared = null;
+        if (includeAggregations == false && allowDerivedField && localExactFetchMaxDocs > 0 && readerContext.singleSession()
+            && request.localFetchAllowed() && "direct".equals(task.getType()) && task.isCancelled() == false) {
+            prepared = request.takeFetchQuery(
+                readerContext.id(), task.getParentTaskId(), readerContext.indexService().getIndexSettings().getIndexMetadata().getMappingVersion()
+            );
+        }
+        final DefaultSearchContext context = createSearchContext(readerContext, request, defaultSearchTimeout, false, isStreamSearch, prepared);
         try {
             if (request.scroll() != null) {
                 context.scrollContext().scroll = request.scroll();
@@ -1367,7 +1491,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     private DefaultSearchContext createSearchContext(ReaderContext reader, ShardSearchRequest request, TimeValue timeout, boolean validate)
         throws IOException {
-        return createSearchContext(reader, request, timeout, validate, false);
+        return createSearchContext(reader, request, timeout, validate, false, null);
     }
 
     private DefaultSearchContext createSearchContext(
@@ -1375,7 +1499,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         ShardSearchRequest request,
         TimeValue timeout,
         boolean validate,
-        boolean isStreamSearch
+        boolean isStreamSearch,
+        ShardSearchRequest.FetchQuery prepared
     ) throws IOException {
         boolean success = false;
         DefaultSearchContext searchContext = null;
@@ -1403,6 +1528,11 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 concurrentSearchDeciderFactories,
                 isStreamSearch
             );
+            if (prepared != null) {
+                searchContext.useFetchQuery(prepared);
+                success = true;
+                return searchContext;
+            }
             // we clone the query shard context here just for rewriting otherwise we
             // might end up with incorrect state since we are using now() or script services
             // during rewrite and normalized / evaluate templates etc.
@@ -1598,7 +1728,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         context.from(source.from());
         context.size(source.size());
         Map<String, InnerHitContextBuilder> innerHitBuilders = new HashMap<>();
-        if (source.query() != null) {
+        if (source.query() != null && context.parsedQuery() == null) {
             QueryBuilder query = source.query();
 
             // Apply query rewriting optimizations

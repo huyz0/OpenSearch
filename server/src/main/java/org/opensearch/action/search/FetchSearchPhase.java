@@ -37,6 +37,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.opensearch.action.OriginalIndices;
 import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.common.util.concurrent.AtomicArray;
+import org.opensearch.common.util.concurrent.QueueResizableOpenSearchThreadPoolExecutor;
 import org.opensearch.search.RescoreDocIds;
 import org.opensearch.search.SearchPhaseResult;
 import org.opensearch.search.SearchShardTarget;
@@ -50,6 +51,7 @@ import org.opensearch.search.query.QuerySearchResult;
 import org.opensearch.transport.Transport;
 
 import java.util.List;
+import java.util.concurrent.Executor;
 import java.util.function.BiFunction;
 
 /**
@@ -113,12 +115,9 @@ final class FetchSearchPhase extends SearchPhase {
 
     @Override
     public void run() {
-        context.execute(new AbstractRunnable() {
+        AbstractRunnable reduce = new AbstractRunnable() {
             @Override
             protected void doRun() throws Exception {
-                // we do the heavy lifting in this inner run method where we reduce aggs etc. that's why we fork this phase
-                // off immediately instead of forking when we send back the response to the user since there we only need
-                // to merge together the fetched results which is a linear operation.
                 innerRun();
             }
 
@@ -126,7 +125,34 @@ final class FetchSearchPhase extends SearchPhase {
             public void onFailure(Exception e) {
                 context.onPhaseFailure(FetchSearchPhase.this, "", e);
             }
-        });
+        };
+        // Direct responses already restored the coordinator context. Keep the executor wrappers
+        // and the normal fetch action. Never run a reduction on a transport or throttled worker.
+        if (context instanceof SearchQueryThenFetchAsyncAction action
+            && action.phaseExecutor() instanceof QueueResizableOpenSearchThreadPoolExecutor pool
+            && pool.isShutdown() == false
+            && canReduceInline(queryResults, pool)) {
+            pool.runOnCurrentWorker(reduce);
+        } else {
+            context.execute(reduce);
+        }
+    }
+
+    static boolean canReduceInline(AtomicArray<SearchPhaseResult> results, Executor executor) {
+        // Bound the amount of work added to the last query callback. Require every shard
+        // to qualify for exact local fetch, including the simple first-page restrictions.
+        if (results.length() < 2 || results.length() > 8) {
+            return false;
+        }
+        boolean currentWorker = false;
+        for (int i = 0; i < results.length(); i++) {
+            if (results.get(i) instanceof QuerySearchResult result && result.hasLocalRelease()) {
+                currentWorker |= result.onLocalWorker(executor);
+            } else {
+                return false;
+            }
+        }
+        return currentWorker;
     }
 
     private void innerRun() throws Exception {
@@ -154,7 +180,11 @@ final class FetchSearchPhase extends SearchPhase {
             // no docs to fetch -- sidestep everything and return
             if (scoreDocs.length == 0) {
                 // we have to release contexts here to free up resources
-                phaseResults.stream().map(SearchPhaseResult::queryResult).forEach(this::releaseIrrelevantSearchContext);
+                for (SearchPhaseResult result : phaseResults) {
+                    if (result.fetchResult() == null) {
+                        releaseIrrelevantSearchContext(result.queryResult());
+                    }
+                }
                 finishPhase.run();
             } else {
                 final ScoreDoc[] lastEmittedDocPerShard = isScrollSearch
@@ -166,6 +196,12 @@ final class FetchSearchPhase extends SearchPhase {
                     finishPhase,
                     context
                 );
+                // Submit earlier shards in parallel. The last contributor can use this worker
+                // after the normal transport interceptors and reader validation have run.
+                int lastContributor = docIdsToLoad.length - 1;
+                while (lastContributor >= 0 && docIdsToLoad[lastContributor] == null) {
+                    lastContributor--;
+                }
                 for (int i = 0; i < docIdsToLoad.length; i++) {
                     List<Integer> entry = docIdsToLoad[i];
                     SearchPhaseResult queryResult = queryResults.get(i);
@@ -174,11 +210,24 @@ final class FetchSearchPhase extends SearchPhase {
                             // if we got some hits from this shard we have to release the context there
                             // we do this as we go since it will free up resources and passing on the request on the
                             // transport layer is cheap.
-                            releaseIrrelevantSearchContext(queryResult.queryResult());
+                            if (queryResult.fetchResult() == null) {
+                                releaseIrrelevantSearchContext(queryResult.queryResult());
+                            }
                             progressListener.notifyFetchResult(i);
                         }
                         // in any case we count down this result since we don't talk to this shard anymore
                         counter.countDown();
+                    } else if (queryResult.fetchResult() != null) {
+                        FetchSearchResult fetched = queryResult.fetchResult();
+                        // Never associate a hit with another document if a plugin changed the order.
+                        var hits = fetched.hits().getHits();
+                        for (int j = 0; j < entry.size(); j++) {
+                            if (j >= hits.length || hits[j].docId() != entry.get(j)) {
+                                throw new IllegalStateException("Local fetch result does not match reduced shard hits");
+                            }
+                        }
+                        progressListener.notifyFetchResult(i);
+                        counter.onResult(fetched);
                     } else {
                         SearchShardTarget searchShardTarget = queryResult.getSearchShardTarget();
                         Transport.Connection connection = context.getConnection(
@@ -194,7 +243,18 @@ final class FetchSearchPhase extends SearchPhase {
                             queryResult.getShardSearchRequest(),
                             queryResult.getRescoreDocIds()
                         );
-                        executeFetch(i, searchShardTarget, counter, fetchSearchRequest, queryResult.queryResult(), connection);
+                        boolean inline = i == lastContributor && queryResult.queryResult().hasLocalRelease()
+                            && context instanceof SearchQueryThenFetchAsyncAction;
+                        if (inline) {
+                            fetchSearchRequest.setLocalDispatch(((SearchQueryThenFetchAsyncAction) context).phaseExecutor());
+                        }
+                        try {
+                            executeFetch(i, searchShardTarget, counter, fetchSearchRequest, queryResult.queryResult(), connection);
+                        } finally {
+                            if (inline) {
+                                fetchSearchRequest.setLocalDispatch(null);
+                            }
+                        }
                     }
                 }
             }
@@ -276,6 +336,9 @@ final class FetchSearchPhase extends SearchPhase {
         // or using a PIT and if it has at least one hit that didn't make it to the global topDocs
         if (queryResult.hasSearchContext() && context.getRequest().scroll() == null && context.getRequest().pointInTimeBuilder() == null) {
             try {
+                if (queryResult.releaseLocalReader()) {
+                    return;
+                }
                 SearchShardTarget searchShardTarget = queryResult.getSearchShardTarget();
                 Transport.Connection connection = context.getConnection(searchShardTarget.getClusterAlias(), searchShardTarget.getNodeId());
                 context.sendReleaseSearchContext(queryResult.getContextId(), connection, searchShardTarget.getOriginalIndices());

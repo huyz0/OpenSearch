@@ -41,8 +41,10 @@ import org.apache.lucene.search.Collector;
 import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.FieldDoc;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermQuery;
 import org.opensearch.Version;
 import org.opensearch.action.search.SearchShardTask;
 import org.opensearch.action.search.SearchType;
@@ -204,6 +206,43 @@ final class DefaultSearchContext extends SearchContext {
      * things like the type filter or alias filters.
      */
     private ParsedQuery originalQuery;
+    private boolean preparedForFetch;
+
+    static boolean readerIndependent(Query query) {
+        if (query instanceof TermQuery term && term.getClass() == TermQuery.class) {
+            return term.getTermStates() == null;
+        }
+        if (query instanceof ConstantScoreQuery constant) {
+            return readerIndependent(constant.getQuery());
+        }
+        if (query instanceof BooleanQuery bool) {
+            for (var clause : bool.clauses()) {
+                if (readerIndependent(clause.query()) == false) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return query instanceof MatchAllDocsQuery;
+    }
+
+    void rememberFetchQuery() throws IOException {
+        if (originalQuery == null || originalQuery.namedFilters().isEmpty() == false || mapperService().hasNested()
+            || aliasFilter != null || request.getAliasFilter().getQueryBuilder() != null
+            || readerIndependent(originalQuery.query()) == false || readerIndependent(query) == false) {
+            return;
+        }
+        request.rememberFetchQuery(new ShardSearchRequest.FetchQuery(
+            readerContext.id(), task.getParentTaskId(), indexService.getIndexSettings().getIndexMetadata().getMappingVersion(),
+            request.cacheKey(), new ParsedQuery(originalQuery.query()), query
+        ));
+    }
+
+    void useFetchQuery(ShardSearchRequest.FetchQuery prepared) {
+        originalQuery = prepared.parsed();
+        query = prepared.rewritten();
+        preparedForFetch = true;
+    }
 
     /**
      * The query to actually execute.
@@ -438,6 +477,10 @@ final class DefaultSearchContext extends SearchContext {
                         + "] index level setting."
                 );
             }
+        }
+        // Keep window and index limit checks even when query preparation was already done.
+        if (preparedForFetch) {
+            return;
         }
         // initialize the filtering alias based on the provided filters
         try {

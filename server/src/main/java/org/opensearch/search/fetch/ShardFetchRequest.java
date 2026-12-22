@@ -50,6 +50,7 @@ import org.opensearch.transport.TransportRequest;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Map;
+import java.util.concurrent.Executor;
 
 /**
  * Shard level fetch base request. Holds all the info needed to execute a fetch.
@@ -58,6 +59,19 @@ import java.util.Map;
  * @opensearch.internal
  */
 public class ShardFetchRequest extends TransportRequest {
+    // Valid only during synchronous dispatch on the coordinator's current worker.
+    private transient Thread dispatchThread;
+    private transient Executor dispatchExecutor;
+
+    public void setLocalDispatch(Executor executor) {
+        dispatchExecutor = executor;
+        dispatchThread = executor == null ? null : Thread.currentThread();
+    }
+
+    public boolean onDispatchWorker(Executor executor) {
+        return dispatchThread == Thread.currentThread() && dispatchExecutor == executor;
+    }
+
 
     private ShardSearchContextId contextId;
 
@@ -69,8 +83,10 @@ public class ShardFetchRequest extends TransportRequest {
 
     public ShardFetchRequest(ShardSearchContextId contextId, Collection<Integer> list, ScoreDoc lastEmittedDoc) {
         this.contextId = contextId;
-        this.docIds = list.stream().mapToInt(Integer::intValue).toArray();
-        this.size = list.size();
+        this.docIds = new int[list.size()];
+        for (int docId : list) {
+            docIds[size++] = docId;
+        }
         this.lastEmittedDoc = lastEmittedDoc;
     }
 

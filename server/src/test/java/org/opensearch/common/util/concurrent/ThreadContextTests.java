@@ -54,6 +54,66 @@ import static org.hamcrest.Matchers.sameInstance;
 
 public class ThreadContextTests extends OpenSearchTestCase {
 
+    public void testFirstResponseHeaderAcrossRestore() {
+        ThreadContext context = new ThreadContext(Settings.EMPTY);
+        assertNull(context.getFirstResponseHeader("usage"));
+        context.addResponseHeader("usage", "parent");
+        context.addResponseHeader("usage", "shared");
+        context.addResponseHeader("Warning", "keep");
+        Map<String, List<String>> snapshot = context.getResponseHeaders();
+        try (ThreadContext.StoredContext ignored = context.newStoredContext(true)) {
+            context.updateResponseHeader("usage", "child");
+            context.addResponseHeader("usage", "shared");
+            assertEquals("child", context.getFirstResponseHeader("usage"));
+        }
+        assertEquals(List.of("parent", "shared"), snapshot.get("usage"));
+        assertEquals(List.of("child", "shared", "parent"), context.getResponseHeaders().get("usage"));
+        assertEquals("child", context.getFirstResponseHeader("usage"));
+        assertEquals("keep", context.getFirstResponseHeader("Warning"));
+        context.removeResponseHeader("usage");
+        assertNull(context.getFirstResponseHeader("usage"));
+    }
+
+    public void testStoredContextRetainsTaskAndIsolatesWrites() {
+        ThreadContext context = new ThreadContext(Settings.EMPTY);
+        context.putTransient(TASK_ID, 123L);
+        context.putTransient("identity", "parent");
+        try (ThreadContext.StoredContext ignored = context.newStoredContext(true)) {
+            assertEquals(Long.valueOf(123L), context.getTransient(TASK_ID));
+            context.putTransient("child", "local");
+            context.addResponseHeader("test", "first");
+            try (ThreadContext.StoredContext inner = context.newStoredContext(false, List.of("identity", TASK_ID))) {
+                assertNull(context.getTransient("identity"));
+                assertNull(context.getTransient(TASK_ID));
+                context.putTransient("identity", "child");
+                context.addResponseHeader("test", "second");
+            }
+            assertEquals("parent", context.getTransient("identity"));
+            assertEquals(Long.valueOf(123L), context.getTransient(TASK_ID));
+        }
+        assertNull(context.getTransient("child"));
+        assertEquals(List.of("first"), context.getResponseHeaders().get("test"));
+    }
+
+    public void testStoredContextPropagatorsSeeOriginalAndLastReferenceWins() {
+        ThreadContext context = new ThreadContext(Settings.EMPTY);
+        Object original = new StringBuilder("parent");
+        Object first = List.of("child");
+        Object last = Collections.singletonList("child");
+        assertEquals(first, last);
+        assertNotSame(first, last);
+        context.putTransient("key", original);
+        for (Object value : List.of(first, last)) {
+            ThreadContextStatePropagator propagator = Mockito.mock(ThreadContextStatePropagator.class);
+            Mockito.when(propagator.transients(Map.of("key", original), false)).thenReturn(Map.of("key", value));
+            context.registerThreadContextStatePropagator(propagator);
+        }
+        try (ThreadContext.StoredContext ignored = context.newStoredContext(false)) {
+            assertSame(last, context.getTransient("key"));
+        }
+        assertSame(original, context.getTransient("key"));
+    }
+
     public void testStashContext() {
         Settings build = Settings.builder().put("request.headers.default", "1").build();
         ThreadContext threadContext = new ThreadContext(build);

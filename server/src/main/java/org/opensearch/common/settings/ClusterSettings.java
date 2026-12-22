@@ -453,6 +453,8 @@ public final class ClusterSettings extends AbstractScopedSettings {
                 IngestService.MAX_NUMBER_OF_INGEST_PROCESSORS,
                 IngestService.SYSTEM_INGEST_PIPELINE_ENABLED,
                 SearchService.DEFAULT_SEARCH_TIMEOUT_SETTING,
+                SearchService.LOCAL_QUERY_FETCH_MAX_DOCS,
+                SearchService.LOCAL_EXACT_FETCH_MAX_DOCS,
                 SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS,
                 SearchPipelineService.ENABLED_SYSTEM_GENERATED_FACTORIES_SETTING,
                 TransportSearchAction.SHARD_COUNT_LIMIT_SETTING,

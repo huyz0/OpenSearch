@@ -864,6 +864,10 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
         return searchTransportService;
     }
 
+    final Executor phaseExecutor() {
+        return executor;
+    }
+
     @Override
     public final void execute(Runnable command) {
         executor.execute(command);

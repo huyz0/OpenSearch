@@ -56,6 +56,7 @@ import org.opensearch.core.tasks.TaskId;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MatchNoneQueryBuilder;
+import org.opensearch.index.query.ParsedQuery;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryRewriteContext;
 import org.opensearch.index.query.QueryShardContext;
@@ -105,6 +106,36 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
     private final OriginalIndices originalIndices;
 
     private boolean canReturnNullResponseIfMatchNoDocs;
+    // Set only by the ordinary query-then-fetch coordinator. Never copy or serialize this hint:
+    // remote response readers still expect a query-only result for a multi-shard search.
+    private boolean localFetchAllowed;
+
+    // Local to one shard request. No reader, task, filters from the security plugin,
+    // or mutable SearchContext is transferred. Never copied or serialized.
+    private transient volatile FetchQuery fetchQuery;
+
+    public record FetchQuery(
+        ShardSearchContextId readerId,
+        TaskId parent,
+        long mappingVersion,
+        BytesReference key,
+        ParsedQuery parsed,
+        org.apache.lucene.search.Query rewritten
+    ) {}
+
+    public void rememberFetchQuery(FetchQuery query) {
+        fetchQuery = query;
+    }
+
+    public synchronized FetchQuery takeFetchQuery(ShardSearchContextId reader, TaskId parent, long mappingVersion) throws IOException {
+        FetchQuery saved = fetchQuery;
+        fetchQuery = null;
+        if (saved == null || saved.readerId().equals(reader) == false || saved.parent().equals(parent) == false
+            || saved.mappingVersion() != mappingVersion || saved.key().equals(cacheKey()) == false) {
+            return null;
+        }
+        return saved;
+    }
     private SearchSortValuesAndFormats bottomSortValues;
 
     // these are the only mutable fields, as they are subject to rewriting
@@ -446,6 +477,14 @@ public class ShardSearchRequest extends TransportRequest implements IndicesReque
      */
     public boolean canReturnNullResponseIfMatchNoDocs() {
         return canReturnNullResponseIfMatchNoDocs;
+    }
+
+    public void allowLocalFetch() {
+        localFetchAllowed = true;
+    }
+
+    public boolean localFetchAllowed() {
+        return localFetchAllowed;
     }
 
     public void canReturnNullResponseIfMatchNoDocs(boolean value) {

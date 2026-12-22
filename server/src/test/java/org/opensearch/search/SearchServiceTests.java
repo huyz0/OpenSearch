@@ -34,8 +34,12 @@ package org.opensearch.search;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.opensearch.OpenSearchException;
 import org.opensearch.action.OriginalIndices;
@@ -68,6 +72,7 @@ import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.core.tasks.TaskId;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexNotFoundException;
@@ -78,6 +83,7 @@ import org.opensearch.index.mapper.DerivedFieldType;
 import org.opensearch.index.query.AbstractQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.index.query.MatchNoneQueryBuilder;
+import org.opensearch.index.query.ParsedQuery;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryRewriteContext;
 import org.opensearch.index.query.QueryShardContext;
@@ -459,6 +465,77 @@ public class SearchServiceTests extends OpenSearchSingleNodeTestCase {
         assertEquals(0, totalStats.getQueryCurrent());
         assertEquals(0, totalStats.getScrollCurrent());
         assertEquals(0, totalStats.getFetchCurrent());
+    }
+
+    public void testExactFetchQueryIsLocalAndSingleUse() throws IOException {
+        SearchSourceBuilder source = new SearchSourceBuilder().query(new TermQueryBuilder("key", "value")).size(10);
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true).source(source),
+            new ShardId("index", "uuid", 0),
+            3,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            Strings.EMPTY_ARRAY
+        );
+        ShardSearchContextId id = new ShardSearchContextId("session", 1);
+        TaskId parent = new TaskId("node", 42);
+        Query term = new TermQuery(new Term("key", "value"));
+        var plan = new ShardSearchRequest.FetchQuery(id, parent, 7L, request.cacheKey(), new ParsedQuery(term), term);
+        request.rememberFetchQuery(plan);
+        assertNull(new ShardSearchRequest(request).takeFetchQuery(id, parent, 7L));
+        assertSame(plan, request.takeFetchQuery(id, parent, 7L));
+        assertNull(request.takeFetchQuery(id, parent, 7L));
+        request.rememberFetchQuery(plan);
+        assertNull(request.takeFetchQuery(new ShardSearchContextId("other", 1), parent, 7L));
+        request.rememberFetchQuery(plan);
+        assertNull(request.takeFetchQuery(id, new TaskId("node", 43), 7L));
+        request.rememberFetchQuery(plan);
+        assertNull(request.takeFetchQuery(id, parent, 8L));
+        request.rememberFetchQuery(plan);
+        source.query(new TermQueryBuilder("key", "changed"));
+        assertNull(request.takeFetchQuery(id, parent, 7L));
+        assertNull(request.takeFetchQuery(id, parent, 7L));
+    }
+
+    public void testExactFetchQueryRejectsUnsupportedClauses() {
+        Query term = new TermQuery(new Term("key", "value"));
+        assertTrue(DefaultSearchContext.readerIndependent(term));
+        assertTrue(DefaultSearchContext.readerIndependent(new ConstantScoreQuery(term)));
+        assertFalse(DefaultSearchContext.readerIndependent(new ConstantScoreQuery(new BoostQuery(term, 2f))));
+    }
+
+    public void testLocalQueryFetchEligibility() {
+        SearchSourceBuilder source = new SearchSourceBuilder().query(new TermQueryBuilder("key", "value")).size(10);
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true).source(source),
+            new ShardId("index", "uuid", 0),
+            3,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            Strings.EMPTY_ARRAY
+        );
+        assertFalse(request.localFetchAllowed());
+        request.allowLocalFetch();
+        assertTrue(request.localFetchAllowed());
+        assertFalse(new ShardSearchRequest(request).localFetchAllowed());
+        assertTrue(SearchService.canFetchLocally(request, 10, 30));
+        assertFalse(SearchService.canFetchLocally(request, 10, 0));
+        assertFalse(SearchService.canFetchLocally(request, 10, 29));
+        assertTrue(SearchService.canFetchLocally(request, 10, 10, true));
+        assertFalse(SearchService.canFetchLocally(request, 10, 9, true));
+        assertFalse(SearchService.canFetchLocally(request, Integer.MAX_VALUE, 200));
+        source.from(1);
+        assertFalse(SearchService.canFetchLocally(request, 10, 30));
+        source.from(0).profile(true);
+        assertFalse(SearchService.canFetchLocally(request, 10, 30));
+        source.profile(false).sort("key");
+        assertFalse(SearchService.canFetchLocally(request, 10, 30));
     }
 
     public void testTimeout() throws IOException {

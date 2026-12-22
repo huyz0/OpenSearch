@@ -52,6 +52,7 @@ import org.opensearch.search.profile.ProfileShardResult;
 import org.opensearch.search.suggest.Suggest;
 
 import java.io.IOException;
+import java.util.concurrent.Executor;
 
 import static org.opensearch.common.lucene.Lucene.readTopDocs;
 import static org.opensearch.common.lucene.Lucene.writeTopDocs;
@@ -63,6 +64,39 @@ import static org.opensearch.common.lucene.Lucene.writeTopDocs;
  */
 @PublicApi(since = "1.0.0")
 public final class QuerySearchResult extends SearchPhaseResult {
+
+    // Bound to the originating single-use reader. Never copied to the wire or accepted from a client.
+    private Runnable localRelease;
+    private transient Executor queryExecutor;
+    private transient long queryWorkerId;
+
+    /** Only a local response can identify a worker that already ran this search. */
+    public void recordLocalWorker(Executor executor) {
+        queryExecutor = executor;
+        queryWorkerId = Thread.currentThread().threadId();
+    }
+
+    public boolean onLocalWorker(Executor executor) {
+        return queryExecutor == executor && queryWorkerId == Thread.currentThread().threadId();
+    }
+
+    public void setLocalRelease(Runnable release) {
+        this.localRelease = release;
+    }
+
+    public boolean hasLocalRelease() {
+        return localRelease != null;
+    }
+
+    public boolean releaseLocalReader() {
+        Runnable release = localRelease;
+        if (release == null) {
+            return false;
+        }
+        localRelease = null;
+        release.run();
+        return true;
+    }
 
     private int from;
     private int size;

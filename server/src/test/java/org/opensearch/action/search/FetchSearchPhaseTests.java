@@ -38,6 +38,7 @@ import org.apache.lucene.tests.store.MockDirectoryWrapper;
 import org.opensearch.action.OriginalIndices;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
+import org.opensearch.common.util.concurrent.AtomicArray;
 import org.opensearch.common.util.concurrent.OpenSearchExecutors;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.NoopCircuitBreaker;
@@ -45,9 +46,11 @@ import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.SearchPhaseResult;
 import org.opensearch.search.SearchShardTarget;
 import org.opensearch.search.fetch.FetchSearchResult;
 import org.opensearch.search.fetch.QueryFetchSearchResult;
+import org.opensearch.search.fetch.ShardFetchRequest;
 import org.opensearch.search.fetch.ShardFetchSearchRequest;
 import org.opensearch.search.internal.ShardSearchContextId;
 import org.opensearch.search.query.QuerySearchResult;
@@ -55,10 +58,22 @@ import org.opensearch.test.InternalAggregationTestCase;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.Transport;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class FetchSearchPhaseTests extends OpenSearchTestCase {
+
+    public void testFetchRequestCopiesDocIdsInOrder() {
+        ShardSearchContextId id = new ShardSearchContextId("session", 1L);
+        List<Integer> docs = new ArrayList<>(List.of(300, 1, 300, 0));
+        ShardFetchRequest request = new ShardFetchRequest(id, docs, null);
+        docs.clear();
+        assertEquals(4, request.docIdsSize());
+        assertArrayEquals(new int[] { 300, 1, 300, 0 }, request.docIds());
+        assertEquals(0, new ShardFetchRequest(id, docs, null).docIdsSize());
+    }
 
     public void testShortcutQueryAndFetchOptimization() {
         SearchPhaseController controller = new SearchPhaseController(
@@ -122,6 +137,14 @@ public class FetchSearchPhaseTests extends OpenSearchTestCase {
     }
 
     public void testFetchTwoDocument() {
+        fetchTwoDocuments(false);
+    }
+
+    public void testMixLocalQueryFetchAndOrdinaryShard() {
+        fetchTwoDocuments(true);
+    }
+
+    private void fetchTwoDocuments(boolean localFirst) {
         MockSearchPhaseContext mockSearchPhaseContext = new MockSearchPhaseContext(2);
         SearchPhaseController controller = new SearchPhaseController(
             writableRegistry(),
@@ -151,7 +174,16 @@ public class FetchSearchPhaseTests extends OpenSearchTestCase {
         );
         queryResult.size(resultSetSize); // the size of the result set
         queryResult.setShardIndex(0);
-        results.consumeResult(queryResult, () -> {});
+        if (localFirst) {
+            FetchSearchResult fetched = new FetchSearchResult();
+            fetched.hits(new SearchHits(new SearchHit[] { new SearchHit(42) }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0F));
+            QueryFetchSearchResult combined = new QueryFetchSearchResult(queryResult, fetched);
+            combined.setShardIndex(0);
+            combined.setSearchShardTarget(queryResult.getSearchShardTarget());
+            results.consumeResult(combined, () -> {});
+        } else {
+            results.consumeResult(queryResult, () -> {});
+        }
 
         final ShardSearchContextId ctx2 = new ShardSearchContextId(UUIDs.base64UUID(), 321);
         queryResult = new QuerySearchResult(
@@ -184,6 +216,7 @@ public class FetchSearchPhaseTests extends OpenSearchTestCase {
                         new SearchHits(new SearchHit[] { new SearchHit(84) }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 2.0F)
                     );
                 } else {
+                    assertFalse("a combined shard must not fetch twice", localFirst);
                     assertEquals(ctx1, request.contextId());
                     fetchResult.hits(
                         new SearchHits(new SearchHit[] { new SearchHit(42) }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0F)
@@ -497,7 +530,77 @@ public class FetchSearchPhaseTests extends OpenSearchTestCase {
         assertTrue(mockSearchPhaseContext.releasedSearchContexts.isEmpty());
     }
 
-    public void testCleanupIrrelevantContexts() { // contexts that are not fetched should be cleaned up
+    public void testLocalReductionRequiresEligibleResultsAndCurrentWorker() throws InterruptedException {
+        java.util.concurrent.Executor executor = Runnable::run;
+        AtomicArray<SearchPhaseResult> results = new AtomicArray<>(2);
+        QuerySearchResult first = new QuerySearchResult();
+        first.setLocalRelease(() -> {});
+        first.recordLocalWorker(executor);
+        results.set(0, first);
+        assertFalse(FetchSearchPhase.canReduceInline(results, executor));
+        QuerySearchResult second = new QuerySearchResult();
+        results.set(1, second);
+        assertFalse(FetchSearchPhase.canReduceInline(results, executor));
+        second.setLocalRelease(() -> {});
+        assertTrue(FetchSearchPhase.canReduceInline(results, executor));
+        assertFalse(FetchSearchPhase.canReduceInline(results, Runnable::run));
+        AtomicInteger other = new AtomicInteger();
+        Thread thread = new Thread(() -> {
+            if (FetchSearchPhase.canReduceInline(results, executor)) {
+                other.incrementAndGet();
+            }
+        });
+        thread.start();
+        thread.join();
+        assertEquals(0, other.get());
+        assertTrue(first.releaseLocalReader());
+        assertFalse(FetchSearchPhase.canReduceInline(results, executor));
+    }
+
+    public void testLocalReductionFanoutLimit() {
+        java.util.concurrent.Executor executor = Runnable::run;
+        for (int shards : new int[] { 1, 8, 9 }) {
+            AtomicArray<SearchPhaseResult> results = new AtomicArray<>(shards);
+            for (int i = 0; i < shards; i++) {
+                QuerySearchResult result = new QuerySearchResult();
+                result.setLocalRelease(() -> {});
+                result.recordLocalWorker(executor);
+                results.set(i, result);
+            }
+            assertEquals(shards == 8, FetchSearchPhase.canReduceInline(results, executor));
+        }
+    }
+
+    public void testLocalDispatchRequiresSameWorkerAndExecutor() throws InterruptedException {
+        ShardFetchRequest request = new ShardFetchRequest(new ShardSearchContextId("session", 1L), List.of(1), null);
+        java.util.concurrent.Executor executor = Runnable::run;
+        assertFalse(request.onDispatchWorker(executor));
+        request.setLocalDispatch(executor);
+        assertTrue(request.onDispatchWorker(executor));
+        assertFalse(request.onDispatchWorker(Runnable::run));
+        AtomicInteger otherThread = new AtomicInteger();
+        Thread other = new Thread(() -> {
+            if (request.onDispatchWorker(executor)) {
+                otherThread.incrementAndGet();
+            }
+        });
+        other.start();
+        other.join();
+        assertEquals(0, otherThread.get());
+        request.setLocalDispatch(null);
+        assertFalse(request.onDispatchWorker(executor));
+    }
+
+    public void testCleanupIrrelevantContexts() {
+        cleanupIrrelevantContexts(false);
+    }
+
+    public void testExactLocalFetchReleasesOnlyLosingReader() {
+        cleanupIrrelevantContexts(true);
+    }
+
+    private void cleanupIrrelevantContexts(boolean local) {
+        AtomicInteger released = new AtomicInteger();
         MockSearchPhaseContext mockSearchPhaseContext = new MockSearchPhaseContext(2);
         SearchPhaseController controller = new SearchPhaseController(
             writableRegistry(),
@@ -527,6 +630,9 @@ public class FetchSearchPhaseTests extends OpenSearchTestCase {
         );
         queryResult.size(resultSetSize); // the size of the result set
         queryResult.setShardIndex(0);
+        if (local) {
+            queryResult.setLocalRelease(released::incrementAndGet);
+        }
         results.consumeResult(queryResult, () -> {});
 
         final ShardSearchContextId ctx2 = new ShardSearchContextId(UUIDs.base64UUID(), 321);
@@ -544,6 +650,9 @@ public class FetchSearchPhaseTests extends OpenSearchTestCase {
         );
         queryResult.size(resultSetSize);
         queryResult.setShardIndex(1);
+        if (local) {
+            queryResult.setLocalRelease(() -> fail("the winning reader belongs to the fetch action"));
+        }
         results.consumeResult(queryResult, () -> {});
 
         mockSearchPhaseContext.searchTransport = new SearchTransportService(null, null) {
@@ -556,6 +665,7 @@ public class FetchSearchPhaseTests extends OpenSearchTestCase {
             ) {
                 FetchSearchResult fetchResult = new FetchSearchResult();
                 if (request.contextId().getId() == 321) {
+                    assertArrayEquals(new int[] { 84 }, request.docIds());
                     fetchResult.hits(
                         new SearchHits(new SearchHit[] { new SearchHit(84) }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 2.0F)
                     );
@@ -587,7 +697,8 @@ public class FetchSearchPhaseTests extends OpenSearchTestCase {
         assertEquals(84, searchResponse.getHits().getAt(0).docId());
         assertEquals(0, searchResponse.getFailedShards());
         assertEquals(2, searchResponse.getSuccessfulShards());
-        assertEquals(1, mockSearchPhaseContext.releasedSearchContexts.size());
-        assertTrue(mockSearchPhaseContext.releasedSearchContexts.contains(ctx1));
+        assertEquals(local ? 1 : 0, released.get());
+        assertEquals(local ? 0 : 1, mockSearchPhaseContext.releasedSearchContexts.size());
+        assertEquals(local == false, mockSearchPhaseContext.releasedSearchContexts.contains(ctx1));
     }
 }

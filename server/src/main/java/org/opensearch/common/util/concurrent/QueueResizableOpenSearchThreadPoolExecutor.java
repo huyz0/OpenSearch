@@ -106,6 +106,11 @@ public final class QueueResizableOpenSearchThreadPoolExecutor extends OpenSearch
         this.poolWaitTime = new CounterMetric();
     }
 
+    /** Run a continuation already on this pool, retaining the task and thread context wrappers. */
+    public void runOnCurrentWorker(Runnable command) {
+        wrapRunnable(command).run();
+    }
+
     @Override
     protected Runnable wrapRunnable(Runnable command) {
         return super.wrapRunnable(this.runnableWrapper.apply(command));

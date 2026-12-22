@@ -409,11 +409,7 @@ public class TaskResourceTrackingService implements RunnableTaskExecutionListene
      * @return {@link TaskResourceInfo} or null if the header is absent or cannot be deserialized
      */
     public TaskResourceInfo getTaskResourceUsageFromThreadContext() {
-        List<String> taskResourceUsages = threadPool.getThreadContext().getResponseHeaders().get(TASK_RESOURCE_USAGE);
-        if (taskResourceUsages == null || taskResourceUsages.isEmpty()) {
-            return null;
-        }
-        String usage = taskResourceUsages.get(0);
+        String usage = threadPool.getThreadContext().getFirstResponseHeader(TASK_RESOURCE_USAGE);
         if (usage == null || usage.isEmpty()) {
             return null;
         }

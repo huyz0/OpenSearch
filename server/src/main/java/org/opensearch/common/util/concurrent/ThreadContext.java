@@ -35,7 +35,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.common.annotation.PublicApi;
-import org.opensearch.common.collect.MapBuilder;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
@@ -53,7 +52,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -61,12 +59,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.function.BiConsumer;
-import java.util.function.BinaryOperator;
 import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.stream.Collector;
-import java.util.stream.Stream;
 
 import static org.opensearch.http.HttpTransportSettings.SETTING_HTTP_MAX_WARNING_HEADER_COUNT;
 import static org.opensearch.http.HttpTransportSettings.SETTING_HTTP_MAX_WARNING_HEADER_SIZE;
@@ -154,14 +148,17 @@ public final class ThreadContext implements Writeable {
 
         ThreadContextStruct threadContextStruct = DEFAULT_CONTEXT.putPersistent(context.persistentHeaders);
 
-        MapBuilder<String, String> builder = MapBuilder.newMapBuilder();
+        Map<String, String> retained = null;
         for (String requestHeader : Task.REQUEST_HEADERS) {
             if (context.requestHeaders.containsKey(requestHeader)) {
-                builder.put(requestHeader, context.requestHeaders.get(requestHeader));
+                if (retained == null) {
+                    retained = new HashMap<>();
+                }
+                retained.put(requestHeader, context.requestHeaders.get(requestHeader));
             }
         }
-        if (builder.isEmpty() == false) {
-            threadContextStruct = threadContextStruct.putHeaders(builder.immutableMap());
+        if (retained != null) {
+            threadContextStruct = threadContextStruct.putHeaders(retained);
         }
 
         final Map<String, Object> transientHeaders = propagateTransients(context.transientHeaders, context.isSystemContext);
@@ -273,28 +270,46 @@ public final class ThreadContext implements Writeable {
         Collection<String> transientHeadersToClear
     ) {
         final ThreadContextStruct originalContext = threadLocal.get();
-        final Map<String, Object> newTransientHeaders = new HashMap<>(originalContext.transientHeaders);
-
-        boolean transientHeadersModified = false;
-        final Map<String, Object> transientHeaders = propagateTransients(originalContext.transientHeaders, originalContext.isSystemContext);
-        if (!transientHeaders.isEmpty()) {
-            newTransientHeaders.putAll(transientHeaders);
-            transientHeadersModified = true;
+        final Map<String, Object> source = originalContext.transientHeaders;
+        Map<String, Object> updated = source;
+        boolean propagatedHeaders = false;
+        // A local dispatch often propagates the exact task and identity objects already present.
+        // Run every propagator against the original snapshot, preserving last-writer precedence.
+        for (ThreadContextStatePropagator propagator : propagators) {
+            Map<String, Object> values = propagator.transients(source, originalContext.isSystemContext);
+            if (values.isEmpty()) {
+                continue;
+            }
+            propagatedHeaders = true;
+            for (Map.Entry<String, Object> entry : values.entrySet()) {
+                String key = entry.getKey();
+                Object value = entry.getValue();
+                // Equal objects can carry distinct request state. Only identity permits reuse.
+                if (updated.get(key) != value || (value == null && updated.containsKey(key) == false)) {
+                    if (updated == source) {
+                        updated = new HashMap<>(source);
+                    }
+                    updated.put(key, value);
+                }
+            }
         }
 
         // clear specific transient headers from the current context
         for (String transientHeaderToClear : transientHeadersToClear) {
-            if (newTransientHeaders.containsKey(transientHeaderToClear)) {
-                newTransientHeaders.remove(transientHeaderToClear);
-                transientHeadersModified = true;
+            if (updated.containsKey(transientHeaderToClear)) {
+                if (updated == source) {
+                    updated = new HashMap<>(source);
+                }
+                updated.remove(transientHeaderToClear);
             }
         }
 
-        if (transientHeadersModified == true) {
+        // Retain the context boundary used by response header restoration even when the map is shared.
+        if (propagatedHeaders || updated != source) {
             ThreadContextStruct threadContextStruct = new ThreadContextStruct(
                 originalContext.requestHeaders,
                 originalContext.responseHeaders,
-                newTransientHeaders,
+                updated,
                 originalContext.persistentHeaders,
                 originalContext.isSystemContext,
                 originalContext.warningHeadersSize
@@ -466,6 +481,12 @@ public final class ThreadContext implements Writeable {
         }
 
         return Collections.unmodifiableMap(map);
+    }
+
+    /** Returns the first value of a response header without copying unrelated headers, or null when absent. */
+    public String getFirstResponseHeader(String key) {
+        Set<String> values = threadLocal.get().responseHeaders.get(key);
+        return values == null || values.isEmpty() ? null : values.iterator().next();
     }
 
     /**
@@ -786,8 +807,12 @@ public final class ThreadContext implements Writeable {
                 String key = entry.getKey();
                 final Set<String> existingValues = newResponseHeaders.get(key);
                 if (existingValues != null) {
-                    final Set<String> newValues = Stream.concat(entry.getValue().stream(), existingValues.stream())
-                        .collect(LINKED_HASH_SET_COLLECTOR);
+                    if (entry.getValue() == existingValues) {
+                        continue;
+                    }
+                    // Child values precede parent values, including when the sets overlap.
+                    final Set<String> newValues = new LinkedHashSet<>(entry.getValue());
+                    newValues.addAll(existingValues);
                     newResponseHeaders.put(key, Collections.unmodifiableSet(newValues));
                 } else {
                     newResponseHeaders.put(key, entry.getValue());
@@ -844,15 +869,14 @@ public final class ThreadContext implements Writeable {
                 if (existingValues.contains(uniqueValue.apply(value))) {
                     return this;
                 }
-                Set<String> newValues;
-                if (replaceExistingKey) {
-                    newValues = Stream.of(value).collect(LINKED_HASH_SET_COLLECTOR);
-                } else {
-                    // preserve insertion order
-                    newValues = Stream.concat(existingValues.stream(), Stream.of(value)).collect(LINKED_HASH_SET_COLLECTOR);
-                }
                 newResponseHeaders = new HashMap<>(responseHeaders);
-                newResponseHeaders.put(key, Collections.unmodifiableSet(newValues));
+                if (replaceExistingKey) {
+                    newResponseHeaders.put(key, Collections.singleton(value));
+                } else {
+                    Set<String> newValues = new LinkedHashSet<>(existingValues);
+                    newValues.add(value);
+                    newResponseHeaders.put(key, Collections.unmodifiableSet(newValues));
+                }
             } else {
                 newResponseHeaders = new HashMap<>(responseHeaders);
                 newResponseHeaders.put(key, Collections.singleton(value));
@@ -1021,46 +1045,4 @@ public final class ThreadContext implements Writeable {
             return in;
         }
     }
-
-    private static final Collector<String, Set<String>, Set<String>> LINKED_HASH_SET_COLLECTOR = new LinkedHashSetCollector<>();
-
-    /**
-     * Collector based on a linked hash set
-     *
-     * @opensearch.internal
-     */
-    private static class LinkedHashSetCollector<T> implements Collector<T, Set<T>, Set<T>> {
-        @Override
-        public Supplier<Set<T>> supplier() {
-            return LinkedHashSet::new;
-        }
-
-        @Override
-        public BiConsumer<Set<T>, T> accumulator() {
-            return Set::add;
-        }
-
-        @Override
-        public BinaryOperator<Set<T>> combiner() {
-            return (left, right) -> {
-                left.addAll(right);
-                return left;
-            };
-        }
-
-        @Override
-        public Function<Set<T>, Set<T>> finisher() {
-            return Function.identity();
-        }
-
-        private static final Set<Characteristics> CHARACTERISTICS = Collections.unmodifiableSet(
-            EnumSet.of(Collector.Characteristics.IDENTITY_FINISH)
-        );
-
-        @Override
-        public Set<Characteristics> characteristics() {
-            return CHARACTERISTICS;
-        }
-    }
-
 }
