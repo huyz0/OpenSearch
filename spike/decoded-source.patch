@@ -1,0 +1,218 @@
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/AcceleratedSearchPlugin.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/AcceleratedSearchPlugin.java
+index 0da9b5f0..8c5a9d43 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/AcceleratedSearchPlugin.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/AcceleratedSearchPlugin.java
+@@ -282,6 +282,7 @@ public class AcceleratedSearchPlugin extends Plugin implements
+
+     public AcceleratedSearchPlugin(Settings settings, Path configPath) {
+         CoreAccess.initialize();
++        DirectDocs.limit = (long) DirectDocs.MB.get(settings) << 20;
+         this.nodeSettings = settings;
+         this.libraryPath = NativeLibrary.load(pluginDir());
+         org.apache.lucene.util.Version host = org.apache.lucene.util.Version.LATEST;
+@@ -754,6 +755,7 @@ public class AcceleratedSearchPlugin extends Plugin implements
+         settings.addAll(List.of(
+             AcceleratedQueryPhaseSearcher.ENABLED,
+             DirectSearch.ENABLED,
++            DirectDocs.MB,
+             AcceleratedSql.ENABLED,
+             AcceleratedArrow.ENABLED,
+             AcceleratedArrow.TABLES,
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectDocs.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectDocs.java
+new file mode 100644
+index 00000000..04035b10
+--- /dev/null
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectDocs.java
+@@ -0,0 +1,83 @@
++/*
++ * Licensed under the Apache License, Version 2.0 -- see the repository's LICENSE.
++ */
++package org.lucenerust.opensearch;
++
++import java.lang.foreign.MemorySegment;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.Set;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import org.apache.lucene.index.IndexReader;
++import org.opensearch.common.settings.Setting;
++
++/** Optional decoded stored fields for immutable leaves. Never caches authorization, hit selection or response JSON. */
++final class DirectDocs {
++    static final Setting<Integer> MB = Setting.intSetting(
++        "search.accelerated.direct.source_cache_mb", 0, 0, 1024, Setting.Property.NodeScope);
++    static volatile long limit;
++    static volatile long bytes, hits, misses, evictions;
++    private static final Set<IndexReader.CacheKey> readers = new HashSet<>();
++    private static final LinkedHashMap<Key, Entry> docs = new LinkedHashMap<>(256, .75f, true);
++
++    record Key(IndexReader.CacheKey reader, int doc) {}
++
++    // The response owns the first reference. Eviction never revokes a pending Netty write.
++    static final class Entry {
++        final MemorySegment data;
++        final AtomicInteger refs = new AtomicInteger(1);
++
++        Entry(MemorySegment data) {
++            this.data = data;
++        }
++
++        void release() {
++            if (refs.decrementAndGet() == 0) SourceLease.free(data);
++        }
++    }
++
++    static synchronized Entry acquire(Key key) {
++        Entry e = docs.get(key);
++        if (e != null) {
++            hits++;
++            e.refs.incrementAndGet();
++        } else {
++            misses++;
++        }
++        return e;
++    }
++
++    static synchronized void remember(IndexReader.CacheHelper helper, Key key, Entry e) {
++        long n = e.data.byteSize();
++        if (n > limit || docs.containsKey(key)) return;
++        if (!readers.contains(key.reader())) {
++            helper.addClosedListener(DirectDocs::invalidate);
++            readers.add(key.reader());
++        }
++        while (bytes > limit - n) {
++            drop(docs.pollFirstEntry().getValue());
++            evictions++;
++        }
++        docs.put(key, e);
++        e.refs.incrementAndGet();
++        bytes += n;
++    }
++
++    private static void drop(Entry e) {
++        bytes -= e.data.byteSize();
++        e.release();
++    }
++
++    private static synchronized void invalidate(IndexReader.CacheKey reader) {
++        readers.remove(reader);
++        var it = docs.entrySet().iterator();
++        while (it.hasNext()) {
++            var item = it.next();
++            if (item.getKey().reader() == reader) {
++                it.remove();
++                drop(item.getValue());
++            }
++        }
++    }
++}
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
+index cc78bc6b..5eefc98a 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
+@@ -801,7 +801,7 @@ final class NativeStoredFieldsReader extends FilterDirectoryReader {
+             // reads that follow, so it is never left out.
+             boolean skipSource = !derived && skipsSource(visitor);
+             SourceLease lease = !derived && visitor instanceof DirectResponse.HitFields hit ? hit.lease : null;
+-            int rc = NativeSearch.document(h, ord, docID, skipSource ? NativeCall.SKIP_SOURCE : 0, lease, bytes -> {
++            NativeBridge.Borrowed replayDoc = bytes -> {
+                 // Budget for the ordinary response copy even when the channel can retain the source.
+                 NativeMemory.chargeHeap(2 * bytes.byteSize());
+                 SourceLoader source = (fi, v) -> derivedSource(h, docID, fi, v, lucene);
+@@ -817,7 +817,13 @@ final class NativeStoredFieldsReader extends FilterDirectoryReader {
+                     last = null;
+                 }
+                 replay(fieldInfos, bytes, visitor, source, values);
+-            });
++            };
++            int rc;
++            if (lease != null && !skipSource && DirectDocs.limit > 0 && lease.cached(in.getReaderCacheHelper(), docID, replayDoc)) {
++                rc = NativeBridge.OK;
++            } else {
++                rc = NativeSearch.document(h, ord, docID, skipSource ? NativeCall.SKIP_SOURCE : 0, lease, replayDoc);
++            }
+             // The fetch phase's memory bound or a cancel: the request fails as the breaker or the
+             // task says, rather than reading the document again on the heap.
+             NativeMemory.check(rc);
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
+index debc15b4..e24abcbe 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
+@@ -68,6 +68,10 @@ public final class RestStatsAction extends BaseRestHandler {
+         b.field("native_source_bytes", SourceLease.SENT.get());
+         b.field("native_source_wraps", SourceLease.WRAPS.get());
+         b.field("native_source_fallbacks", SourceLease.FALLBACK.get());
++        b.field("decoded_bytes", DirectDocs.bytes);
++        b.field("decoded_hits", DirectDocs.hits);
++        b.field("decoded_misses", DirectDocs.misses);
++        b.field("decoded_evictions", DirectDocs.evictions);
+         b.field("direct_fallbacks", stats.directFallbackCounts());
+         var flight = flightStats.get();
+         if (!flight.isEmpty()) b.field("flight", flight);
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java
+index e1496cb0..afa058dc 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java
+@@ -48,7 +48,13 @@ final class SourceLease implements AutoCloseable {
+     void read(MemorySegment owned, NativeBridge.Borrowed use) throws IOException {
+         boolean adopted = false;
+         try {
+-            if (owned.byteSize() >= 8192 && reserve(owned.byteSize())) {
++            var reader = pendingReader;
++            pendingReader = null;
++            if (reader != null && owned.byteSize() >= 8192) {
++                var entry = new DirectDocs.Entry(owned);
++                adopted = true;
++                share(entry, use, reader);
++            } else if (owned.byteSize() >= 8192 && reserve(owned.byteSize())) {
+                 if (arena == null) arena = Arena.ofShared();
+                 MemorySegment scoped = owned.reinterpret(arena, ignored -> free(owned));
+                 adopted = true;
+@@ -62,7 +68,45 @@ final class SourceLease implements AutoCloseable {
+         }
+     }
+
+-    private static void free(MemorySegment owned) {
++    private org.apache.lucene.index.IndexReader.CacheHelper pendingReader;
++    private DirectDocs.Key pendingKey;
++
++    boolean cached(org.apache.lucene.index.IndexReader.CacheHelper reader, int doc, NativeBridge.Borrowed use) throws IOException {
++        pendingReader = null;
++        if (reader == null) return false;
++        DirectDocs.Key key = new DirectDocs.Key(reader.getKey(), doc);
++        DirectDocs.Entry entry = DirectDocs.acquire(key);
++        if (entry == null) {
++            pendingReader = reader;
++            pendingKey = key;
++            return false;
++        }
++        share(entry, use, null);
++        return true;
++    }
++
++    @SuppressWarnings("restricted")
++    private void share(DirectDocs.Entry entry, NativeBridge.Borrowed use, org.apache.lucene.index.IndexReader.CacheHelper reader)
++        throws IOException {
++        boolean adopted = false;
++        try {
++            if (reserve(entry.data.byteSize())) {
++                if (arena == null) arena = Arena.ofShared();
++                MemorySegment scoped = entry.data.reinterpret(arena, ignored -> entry.release());
++                adopted = true;
++                use.read(scoped.asReadOnly());
++                if (reader != null) DirectDocs.remember(reader, pendingKey, entry);
++            } else {
++                try (Arena temp = Arena.ofConfined()) {
++                    use.read(entry.data.reinterpret(temp, null).asReadOnly());
++                }
++            }
++        } finally {
++            if (!adopted) entry.release();
++        }
++    }
++
++    static void free(MemorySegment owned) {
+         try {
+             NativeCall.H.FREE_BYTES.invokeExact(owned, owned.byteSize());
+         } catch (Throwable t) {
