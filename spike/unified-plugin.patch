@@ -1,0 +1,645 @@
+diff --git a/crates/lucene-ffi/src/engine_writer.rs b/crates/lucene-ffi/src/engine_writer.rs
+index f23bee9c..73b18fcf 100644
+--- a/crates/lucene-ffi/src/engine_writer.rs
++++ b/crates/lucene-ffi/src/engine_writer.rs
+@@ -358,7 +358,11 @@ pub unsafe extern "C" fn ffi_engine_writer_apply_ingested(
+             return Err(FfiStatus::InvalidHandle);
+         };
+         let plan = lucene_engine::ingest::plan(plan).ok_or(FfiStatus::InvalidHandle)?;
+-        let id = prepared.id().to_vec();
++        let id = if kind == 0 {
++            Vec::new()
++        } else {
++            prepared.id().to_vec()
++        };
+         let docs = prepared.finish(&plan, seq_no, primary_term, version);
+         crate::purge::writing();
+         let op = if kind == 0 {
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/AcceleratedSearchPlugin.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/AcceleratedSearchPlugin.java
+index 7f5fbd12..0da9b5f0 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/AcceleratedSearchPlugin.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/AcceleratedSearchPlugin.java
+@@ -281,6 +281,7 @@ public class AcceleratedSearchPlugin extends Plugin implements
+     private volatile SemanticModelResolver modelResolver;
+
+     public AcceleratedSearchPlugin(Settings settings, Path configPath) {
++        CoreAccess.initialize();
+         this.nodeSettings = settings;
+         this.libraryPath = NativeLibrary.load(pluginDir());
+         org.apache.lucene.util.Version host = org.apache.lucene.util.Version.LATEST;
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/CoreAccess.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/CoreAccess.java
+new file mode 100644
+index 00000000..9b5cb7a3
+--- /dev/null
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/CoreAccess.java
+@@ -0,0 +1,76 @@
++/*
++ * Licensed under the Apache License, Version 2.0 -- see the repository's LICENSE.
++ */
++package org.lucenerust.opensearch;
++
++import java.util.function.Function;
++
++import org.apache.lucene.index.FieldInfo;
++import org.apache.lucene.index.Term;
++import org.apache.lucene.util.BytesRef;
++import org.opensearch.index.fieldvisitor.FieldsVisitor;
++import org.opensearch.index.mapper.SourceToParse;
++import org.opensearch.index.mapper.Uid;
++
++/** Resolve optional symbols once during plugin construction, before processing any documents. */
++public final class CoreAccess {
++    private CoreAccess() {}
++
++    private interface Binary {
++        void accept(FieldsVisitor visitor, FieldInfo field, BytesRef value);
++    }
++
++    // An unbound method reference resolves its target when the call site links.
++    // Keep each probe to one optional symbol. Never catch failures from an actual operation.
++    private static Function<SourceToParse, Term> linkUid() {
++        try {
++            return SourceToParse::uid;
++        } catch (NoSuchMethodError missing) {
++            return null;
++        }
++    }
++
++    private static Binary linkOwned() {
++        try {
++            return FieldsVisitor::ownedBinaryField;
++        } catch (NoSuchMethodError missing) {
++            return null;
++        }
++    }
++
++    private static boolean linkDirect() {
++        try {
++            return org.opensearch.core.common.bytes.DirectResponseBytes.class != null;
++        } catch (NoClassDefFoundError missing) {
++            if (!"org/opensearch/core/common/bytes/DirectResponseBytes".equals(missing.getMessage())) throw missing;
++            return false;
++        }
++    }
++
++    private static final Function<SourceToParse, Term> UID = linkUid();
++    private static final Binary OWNED = linkOwned();
++    static final boolean DIRECT = linkDirect();
++    static final boolean STORED = OWNED != null;
++    public static final boolean REUSE_UID = UID != null;
++
++    static void initialize() {
++        // Calling a static method forces initialization even when the first operation is a search.
++    }
++
++    public static BytesRef encoded(SourceToParse source) {
++        return REUSE_UID ? UID.apply(source).bytes() : Uid.encodeId(source.id());
++    }
++
++    public static Term uid(SourceToParse source) {
++        return UID.apply(source);
++    }
++
++    static void binary(FieldsVisitor visitor, FieldInfo field, BytesRef value) {
++        if (STORED) OWNED.accept(visitor, field, value);
++        else visitor.binaryField(field, value);
++    }
++
++    static SourceLease lease() {
++        return DIRECT ? new SourceLease() : null;
++    }
++}
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectResponse.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectResponse.java
+index 77b5d37c..d5f1a6b9 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectResponse.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectResponse.java
+@@ -61,11 +61,16 @@ final class DirectResponse {
+
+     /** The response's JSON as UTF-8 bytes, or null when a hit holds something a direct search leaves to OpenSearch. */
+     static BytesReference write(String index, IndexReader reader, long start, DirectWindow window, Hits hits, Shape shape) throws IOException {
++        return write(index, reader, start, window, hits, shape, null);
++    }
++
++    static BytesReference write(String index, IndexReader reader, long start, DirectWindow window, Hits hits, Shape shape, SourceLease lease) throws IOException {
+         int from = window.from();
+         int size = window.size();
+         long[] counts = hits.counts();
+         int found = (int) counts[0];
+-        JsonOut out = new JsonOut(512 + Math.max(found - from, 0) * 512);
++        // Retained sources need only per-hit framing here. JsonOut still grows for long IDs and fields.
++        JsonOut out = new JsonOut(512 + Math.max(found - from, 0) * (lease == null ? 512 : 256));
+         out.append("{\"took\":").append((System.nanoTime() - start) / 1_000_000)
+             .append(",\"timed_out\":false,\"_shards\":{\"total\":1,\"successful\":1,\"skipped\":0,\"failed\":0},\"hits\":{");
+         org.apache.lucene.search.TotalHits total = window.total(counts[1], counts[2] == 1);
+@@ -85,6 +90,10 @@ final class DirectResponse {
+         // StoredFields is thread-confined. Reuse its per-leaf readers only within this response.
+         StoredFields stored = from < found && (shape.ids() || shape.source()) ? reader.storedFields() : null;
+         HitFields visitor = stored == null ? null : new HitFields(shape.source());
++        if (visitor != null && shape.source() && shape.filter() == null) {
++            visitor.lease = lease;
++            out.lease = lease;
++        }
+         byte[] nativeFilter = shape.nativeFilter();
+         for (int i = from; i < found; i++) {
+             if (i > from && out.last() != '[') {
+@@ -114,8 +123,10 @@ final class DirectResponse {
+         private final boolean wantSource;
+         byte[] id = new byte[64];
+         int idLength = -1;
+-        byte[] source = new byte[1024];
++        byte[] source = BytesRef.EMPTY_BYTES;
+         int sourceLength = -1;
++        SourceLease lease;
++        java.nio.ByteBuffer nativeSource;
+         String routing;
+         java.util.ArrayList<String> ignored = new java.util.ArrayList<>(0);
+
+@@ -131,6 +142,7 @@ final class DirectResponse {
+         void reset() {
+             idLength = -1;
+             sourceLength = -1;
++            nativeSource = null;
+             routing = null;
+             ignored.clear();
+         }
+@@ -211,7 +223,13 @@ final class DirectResponse {
+         if (shape.source()) {
+             out.append(",\"_source\":");
+             if (shape.filter() == null) {
+-                out.append(visitor.source, 0, visitor.sourceLength);
++                if (visitor.nativeSource != null) {
++                    visitor.lease.source(out.length(), visitor.nativeSource);
++                } else if (visitor.lease == null && out.retainSource(visitor.source, visitor.sourceLength)) {
++                    visitor.source = BytesRef.EMPTY_BYTES;
++                } else {
++                    out.append(visitor.source, 0, visitor.sourceLength);
++                }
+             } else {
+                 out.append(source(new BytesRef(visitor.source, 0, visitor.sourceLength), shape.filter(), nativeFilter));
+             }
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectSearch.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectSearch.java
+index f9dc3b94..87e89451 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectSearch.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectSearch.java
+@@ -340,16 +340,18 @@ final class DirectSearch {
+                     }
+                     hits = hits.withFields(fields);
+                 }
+-                org.opensearch.core.common.bytes.BytesReference json = DirectResponse.write(index, searcher.getIndexReader(), start, window, hits, shape);
+-                if (json == null) {
+-                    return false;
+-                }
+-                if (hits.docs() != null && hits.counts()[0] > window.from()) {
+-                    ShardSearchCounts.fetch(shard, System.nanoTime() - fetchStart);
++                try (SourceLease lease = CoreAccess.lease()) {
++                    org.opensearch.core.common.bytes.BytesReference json = DirectResponse.write(index, searcher.getIndexReader(), start, window, hits, shape, lease);
++                    if (json == null) {
++                        return false;
++                    }
++                    if (hits.docs() != null && hits.counts()[0] > window.from()) {
++                        ShardSearchCounts.fetch(shard, System.nanoTime() - fetchStart);
++                    }
++                    if (events != null) events.forEach(EventStatsManager::increment);
++                    reply(channel, index, source, json, start, hits.counts()[1], lease);
++                    return true;
+                 }
+-                if (events != null) events.forEach(EventStatsManager::increment);
+-                reply(channel, index, source, json, start, hits.counts()[1]);
+-                return true;
+             }
+         });
+     }
+@@ -500,13 +502,24 @@ final class DirectSearch {
+         return new DirectResponse.Shape(fetch, totalAsInt, none == false);
+     }
+
+-    private void reply(RestChannel channel, String index, SearchSourceBuilder source, org.opensearch.core.common.bytes.BytesReference json, long start, long totalHits) {
++    private void reply(RestChannel channel, String index, SearchSourceBuilder source, org.opensearch.core.common.bytes.BytesReference json, long start, long totalHits, SourceLease lease) {
+         long took = System.nanoTime() - start;
+         stats.nativeQuery();
+         stats.directSearch();
+         stats.nativeTime(took);
+         slowLog(index, took, source, totalHits);
+-        channel.sendResponse(new BytesRestResponse(RestStatus.OK, "application/json", json));
++        BytesRestResponse response = new BytesRestResponse(RestStatus.OK, "application/json", json);
++        if (lease != null && json instanceof org.opensearch.common.lease.Releasable body) {
++            lease.transfer();
++            try {
++                channel.sendResponse(response);
++            } catch (RuntimeException | Error failure) {
++                body.close();
++                throw failure;
++            }
++        } else {
++            channel.sendResponse(response);
++        }
+     }
+
+     /** The query slow log, as the index's thresholds have it: the first level (warn down to trace) whose threshold the search took. */
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/JsonOut.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/JsonOut.java
+index 5f66b206..e1496464 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/JsonOut.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/JsonOut.java
+@@ -4,10 +4,12 @@
+ package org.lucenerust.opensearch;
+
+ import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
+ import java.util.Arrays;
+
+ import org.opensearch.core.common.bytes.BytesArray;
+ import org.opensearch.core.common.bytes.BytesReference;
++import org.opensearch.core.common.bytes.CompositeBytesReference;
+
+ /**
+  * A growing UTF-8 buffer the direct search response is written into. Text is encoded once as it is
+@@ -17,17 +19,25 @@ import org.opensearch.core.common.bytes.BytesReference;
+ final class JsonOut {
+     private byte[] buf;
+     private int len;
++    SourceLease lease;
++    private int start;
++    private int retained;
++    private ArrayList<BytesReference> parts;
+
+     JsonOut(int capacity) {
+         buf = new byte[Math.max(capacity, 64)];
+     }
+
+     int length() {
+-        return len;
++        return Math.addExact(len, retained);
+     }
+
+     /** The last byte written, as a char: the response is ASCII wherever this is asked. */
+     char last() {
++        if (start == len && parts != null) {
++            BytesReference part = parts.getLast();
++            return (char) part.get(part.length() - 1);
++        }
+         return (char) buf[len - 1];
+     }
+
+@@ -82,7 +92,32 @@ final class JsonOut {
+         return this;
+     }
+
++    /** A true result transfers the array to the response. The visitor must replace it before reuse. */
++    boolean retainSource(byte[] source, int size) {
++        if (size < 1024 || (parts != null && parts.size() >= 512)) {
++            return false;
++        }
++        if (parts == null) {
++            parts = new ArrayList<>();
++        }
++        retained = Math.addExact(retained, size);
++        parts.add(new BytesArray(buf, start, len - start));
++        parts.add(new BytesArray(source, 0, size));
++        start = len;
++        return true;
++    }
++
+     BytesReference toBytes() {
++        if (lease != null) {
++            BytesReference body = lease.finish(buf, len);
++            if (body != null) return body;
++        }
++        if (parts != null) {
++            Math.addExact(retained, len);
++            BytesReference[] result = parts.toArray(new BytesReference[parts.size() + 1]);
++            result[parts.size()] = new BytesArray(buf, start, len - start);
++            return CompositeBytesReference.of(result);
++        }
+         return new BytesArray(buf, 0, len);
+     }
+ }
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeCall.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeCall.java
+index 9b98fc43..a9119315 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeCall.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeCall.java
+@@ -249,6 +249,10 @@ final class NativeCall {
+
+     /** {@link #lendOwned} for a call that also takes fetch {@code flags} after the document. */
+     static int lendOwned(MethodHandle call, long handle, int segment, int doc, int flags, NativeBridge.Borrowed use) throws IOException {
++        return lendOwned(call, handle, segment, doc, flags, null, use);
++    }
++
++    static int lendOwned(MethodHandle call, long handle, int segment, int doc, int flags, SourceLease lease, NativeBridge.Borrowed use) throws IOException {
+         if (use == null) {
+             return nullArgument("use");
+         }
+@@ -263,7 +267,8 @@ final class NativeCall {
+         } catch (Throwable t) {
+             throw rethrow(t);
+         }
+-        lend(bytes, use);
++        if (lease == null) lend(bytes, use);
++        else lease.read(bytes, use);
+         return OK;
+     }
+
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeSearch.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeSearch.java
+index 7acf1580..82722ca3 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeSearch.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeSearch.java
+@@ -984,6 +984,10 @@ public final class NativeSearch {
+         return lendOwned(H.DOCUMENT, handle, segment, doc, flags, use);
+     }
+
++    static int document(long handle, int segment, int doc, int flags, SourceLease lease, Borrowed use) throws IOException {
++        return lendOwned(H.DOCUMENT, handle, segment, doc, flags, lease, use);
++    }
++
+     /**
+      * Segment {@code segment}'s document {@code doc} (segment-local): its values of the fields
+      * numbered {@code fields}, encoded as {@code fetch.rs}'s doc-values blob, in {@code out[0]}
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
+index 7fde8193..cc78bc6b 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
+@@ -800,8 +800,9 @@ final class NativeStoredFieldsReader extends FilterDirectoryReader {
+             // A derived _source is rebuilt from the fields around it, and the same blob serves the
+             // reads that follow, so it is never left out.
+             boolean skipSource = !derived && skipsSource(visitor);
+-            int rc = NativeSearch.document(h, ord, docID, skipSource ? NativeCall.SKIP_SOURCE : 0, bytes -> {
+-                // The replay copies the document onto the heap, and the response copies it again.
++            SourceLease lease = !derived && visitor instanceof DirectResponse.HitFields hit ? hit.lease : null;
++            int rc = NativeSearch.document(h, ord, docID, skipSource ? NativeCall.SKIP_SOURCE : 0, lease, bytes -> {
++                // Budget for the ordinary response copy even when the channel can retain the source.
+                 NativeMemory.chargeHeap(2 * bytes.byteSize());
+                 SourceLoader source = (fi, v) -> derivedSource(h, docID, fi, v, lucene);
+                 ValueLoader values = values(h, docID, lucene);
+@@ -1068,7 +1069,9 @@ final class NativeStoredFieldsReader extends FilterDirectoryReader {
+         }
+         int n = (int) blob.byteSize();
+         ReplayScratch scratch = REPLAY_SCRATCH.get();
+-        if (n <= SCRATCH_BYTES && scratch.busy == false) {
++        // Large sources go straight from the borrowed native view to their final heap array.
++        boolean sourceVisitor = visitor instanceof SourceNeed ? CoreAccess.DIRECT && n >= 8192 : CoreAccess.STORED && keepsBytes(visitor);
++        if (n <= SCRATCH_BYTES && scratch.busy == false && (n < 1024 || !sourceVisitor)) {
+             // A small document is copied into the thread's buffer and read from the heap: reading it in place
+             // took a direct buffer per document and, for each binary value, a view of it and a few more objects.
+             scratch.busy = true;
+@@ -1155,8 +1158,19 @@ final class NativeStoredFieldsReader extends FilterDirectoryReader {
+                     b.position(b.position() + len);
+                 }
+                 case BINARY -> {
+-                    if (yes && fields != null) {
+-                        fields.binaryField(fi, new BytesRef(b.array(), b.arrayOffset() + b.position(), len));
++                    if (yes && len >= 8192 && visitor instanceof DirectResponse.HitFields hit && hit.lease != null
++                        && "_source".equals(fi.name) && hit.lease.owns(b)) {
++                        hit.nativeSource = b.slice(b.position(), len);
++                        hit.sourceLength = len;
++                    } else if (yes && fields != null) {
++                        CoreAccess.binary(fields, fi, new BytesRef(b.array(), b.arrayOffset() + b.position(), len));
++                    } else if (yes && CoreAccess.STORED && len >= 1024 && "_source".equals(fi.name) && keepsBytes(visitor)) {
++                        if (len > b.remaining()) {
++                            throw new IOException("truncated stored source");
++                        }
++                        byte[] owned = new byte[len];
++                        b.get(b.position(), owned);
++                        CoreAccess.binary((FieldsVisitor) visitor, fi, new BytesRef(owned));
+                     } else if (yes) {
+                         visitor.binaryField(fi, binary(b, b.position(), len));
+                     }
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
+index 94026aa8..debc15b4 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
+@@ -60,6 +60,14 @@ public final class RestStatsAction extends BaseRestHandler {
+         b.field("opensearch_collector_queries", stats.collectorCount());
+         b.field("live_queries", stats.liveCount());
+         b.field("direct_searches", stats.directCount());
++        b.field("core_uid_reuse", CoreAccess.REUSE_UID);
++        b.field("core_owned_source", CoreAccess.STORED);
++        b.field("core_direct_response", CoreAccess.DIRECT);
++        b.field("native_source_live", SourceLease.LIVE.get());
++        b.field("native_source_peak", SourceLease.PEAK.get());
++        b.field("native_source_bytes", SourceLease.SENT.get());
++        b.field("native_source_wraps", SourceLease.WRAPS.get());
++        b.field("native_source_fallbacks", SourceLease.FALLBACK.get());
+         b.field("direct_fallbacks", stats.directFallbackCounts());
+         var flight = flightStats.get();
+         if (!flight.isEmpty()) b.field("flight", flight);
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java
+new file mode 100644
+index 00000000..e1496cb0
+--- /dev/null
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java
+@@ -0,0 +1,170 @@
++/*
++ * Licensed under the Apache License, Version 2.0 -- see the repository's LICENSE.
++ */
++package org.lucenerust.opensearch;
++
++import java.io.IOException;
++import java.lang.foreign.Arena;
++import java.lang.foreign.MemorySegment;
++import java.nio.ByteBuffer;
++import java.util.ArrayList;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
++
++import org.opensearch.common.lease.Releasable;
++import org.opensearch.core.common.bytes.DirectResponseBytes;
++
++/** One direct JSON response. Never used for pooled scratch, batches or general search hits. */
++final class SourceLease implements AutoCloseable {
++    static final AtomicLong LIVE = new AtomicLong();
++    static final AtomicLong PEAK = new AtomicLong();
++    static final AtomicLong SENT = new AtomicLong();
++    static final AtomicLong FALLBACK = new AtomicLong();
++    static final AtomicLong WRAPS = new AtomicLong();
++    private static final long LIMIT = 128L << 20;
++    private final AtomicInteger refs = new AtomicInteger(1);
++    private Arena arena;
++    private final ArrayList<ByteBuffer> sources = new ArrayList<>();
++    private final ArrayList<Integer> offsets = new ArrayList<>();
++    private long bytes;
++    private boolean transferred;
++
++    private boolean reserve(long n) {
++        long old;
++        do {
++            old = LIVE.get();
++            if (n > LIMIT - old) {
++                FALLBACK.incrementAndGet();
++                return false;
++            }
++        } while (!LIVE.compareAndSet(old, old + n));
++        PEAK.accumulateAndGet(old + n, Math::max);
++        bytes += n;
++        return true;
++    }
++
++    /** Only the owned document result can take this path. Register its exact pointer and length once. */
++    @SuppressWarnings("restricted")
++    void read(MemorySegment owned, NativeBridge.Borrowed use) throws IOException {
++        boolean adopted = false;
++        try {
++            if (owned.byteSize() >= 8192 && reserve(owned.byteSize())) {
++                if (arena == null) arena = Arena.ofShared();
++                MemorySegment scoped = owned.reinterpret(arena, ignored -> free(owned));
++                adopted = true;
++                use.read(scoped);
++            } else {
++                adopted = true;
++                NativeCall.lend(owned, use);
++            }
++        } finally {
++            if (!adopted) free(owned);
++        }
++    }
++
++    private static void free(MemorySegment owned) {
++        try {
++            NativeCall.H.FREE_BYTES.invokeExact(owned, owned.byteSize());
++        } catch (Throwable t) {
++            throw NativeCall.rethrow(t);
++        }
++    }
++
++    boolean owns(ByteBuffer b) {
++        return arena != null && b.isDirect() && MemorySegment.ofBuffer(b).scope().equals(arena.scope());
++    }
++
++    void source(int position, ByteBuffer data) {
++        if (!owns(data)) throw new IllegalStateException("borrowed source");
++        sources.add(data);
++        offsets.add(position);
++    }
++
++    org.opensearch.core.common.bytes.BytesReference finish(byte[] buf, int len) {
++        if (sources.isEmpty()) return null;
++        if (!reserve(len)) {
++            // A mixed response can include large heap fallbacks. Never bypass the cap for framing.
++            int size = len;
++            for (ByteBuffer source : sources) size = Math.addExact(size, source.remaining());
++            ByteBuffer copy = ByteBuffer.allocate(size);
++            int from = 0;
++            for (int i = 0; i < sources.size(); i++) {
++                int pos = offsets.get(i);
++                copy.put(buf, from, pos - from).put(sources.get(i).duplicate());
++                from = pos;
++            }
++            copy.put(buf, from, len - from);
++            return new org.opensearch.core.common.bytes.BytesArray(copy.array());
++        }
++        // One small direct allocation for the JSON framing. The payload stays in Rust's allocations.
++        ByteBuffer framing = arena.allocate(len).asByteBuffer();
++        framing.put(buf, 0, len).flip();
++        ArrayList<ByteBuffer> parts = new ArrayList<>(2 * sources.size() + 1);
++        int at = 0;
++        long payload = 0;
++        for (int i = 0; i < sources.size(); i++) {
++            int pos = offsets.get(i);
++            if (pos > at) parts.add(framing.slice(at, pos - at));
++            parts.add(sources.get(i));
++            payload += sources.get(i).remaining();
++            at = pos;
++        }
++        if (len > at) parts.add(framing.slice(at, len - at));
++        return Body.create(this, parts.toArray(ByteBuffer[]::new), payload);
++    }
++
++    final class Body extends DirectResponseBytes implements Releasable {
++        // Keep the subtype check inside this optional class so stock can verify SourceLease.
++        static org.opensearch.core.common.bytes.BytesReference create(SourceLease owner, ByteBuffer[] parts, long payload) {
++            return owner.new Body(parts, payload);
++        }
++
++        private final long payload;
++        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
++
++        Body(ByteBuffer[] parts, long payload) {
++            super(parts);
++            this.payload = payload;
++        }
++
++        @Override
++        public void retainTransport() {
++            int n;
++            do {
++                n = refs.get();
++                if (n == 0) throw new IllegalStateException("closed native response");
++            } while (!refs.compareAndSet(n, n + 1));
++            WRAPS.incrementAndGet();
++            SENT.addAndGet(payload);
++        }
++
++        @Override
++        public void releaseTransport() {
++            release();
++        }
++
++        @Override
++        public void close() {
++            if (closed.compareAndSet(false, true)) release();
++        }
++    }
++
++    void transfer() {
++        transferred = true;
++    }
++
++    private void release() {
++        if (refs.decrementAndGet() == 0) {
++            try {
++                if (arena != null) arena.close();
++            } finally {
++                LIVE.addAndGet(-bytes);
++            }
++        }
++    }
++
++    @Override
++    public void close() {
++        if (!transferred) release();
++    }
++}
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/NativeIngest.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/NativeIngest.java
+index 24e5440c..74db19b9 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/NativeIngest.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/NativeIngest.java
+@@ -40,6 +40,7 @@ import org.opensearch.index.mapper.SeqNoFieldMapper;
+ import org.opensearch.index.mapper.SourceFieldMapper;
+ import org.opensearch.index.mapper.SourceToParse;
+ import org.opensearch.index.mapper.Uid;
++import org.lucenerust.opensearch.CoreAccess;
+ import org.opensearch.index.mapper.VersionFieldMapper;
+ import org.lucenerust.opensearch.NativeWriter;
+ import org.lucenerust.opensearch.NativeBridge;
+@@ -326,8 +327,10 @@ public final class NativeIngest {
+             return null;
+         }
+         BytesRef src = source.source().toBytesRef();
+-        BytesRef encoded = Uid.encodeId(source.id());
+-        byte[] idBytes = java.util.Arrays.copyOfRange(encoded.bytes, encoded.offset, encoded.offset + encoded.length);
++        BytesRef encoded = CoreAccess.encoded(source);
++        byte[] idBytes = encoded.offset == 0 && encoded.length == encoded.bytes.length
++            ? encoded.bytes
++            : java.util.Arrays.copyOfRange(encoded.bytes, encoded.offset, encoded.offset + encoded.length);
+         long[] out = PREPARED.get();
+         if (NativeWriter.ingestPrepare(c.plan, src.bytes, src.offset, src.length, idBytes, out) != NativeBridge.OK || out[0] == 0) {
+             REFUSED.incrementAndGet();
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/SourceParsing.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/SourceParsing.java
+index 0b252c74..30d80693 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/SourceParsing.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/SourceParsing.java
+@@ -13,6 +13,7 @@ import org.opensearch.index.mapper.IdFieldMapper;
+ import org.opensearch.index.mapper.ParsedDocument;
+ import org.opensearch.index.mapper.SourceToParse;
+ import org.opensearch.index.mapper.Uid;
++import org.lucenerust.opensearch.CoreAccess;
+
+ import java.io.IOException;
+ import java.io.UncheckedIOException;
+@@ -70,7 +71,7 @@ final class SourceParsing {
+             return null;
+         }
+         return new Engine.Index(
+-            new Term(IdFieldMapper.NAME, Uid.encodeId(doc.id())),
++            CoreAccess.REUSE_UID && source.id().equals(doc.id()) ? CoreAccess.uid(source) : new Term(IdFieldMapper.NAME, Uid.encodeId(doc.id())),
+             doc,
+             seqNo,
+             primaryTerm,
