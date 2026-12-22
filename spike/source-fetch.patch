@@ -1,0 +1,129 @@
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectResponse.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectResponse.java
+index 77b5d37c..f96663e7 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectResponse.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/DirectResponse.java
+@@ -211,7 +211,11 @@ final class DirectResponse {
+         if (shape.source()) {
+             out.append(",\"_source\":");
+             if (shape.filter() == null) {
+-                out.append(visitor.source, 0, visitor.sourceLength);
++                if (out.retainSource(visitor.source, visitor.sourceLength)) {
++                    visitor.source = BytesRef.EMPTY_BYTES;
++                } else {
++                    out.append(visitor.source, 0, visitor.sourceLength);
++                }
+             } else {
+                 out.append(source(new BytesRef(visitor.source, 0, visitor.sourceLength), shape.filter(), nativeFilter));
+             }
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/JsonOut.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/JsonOut.java
+index 5f66b206..840fd476 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/JsonOut.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/JsonOut.java
+@@ -4,10 +4,12 @@
+ package org.lucenerust.opensearch;
+
+ import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
+ import java.util.Arrays;
+
+ import org.opensearch.core.common.bytes.BytesArray;
+ import org.opensearch.core.common.bytes.BytesReference;
++import org.opensearch.core.common.bytes.CompositeBytesReference;
+
+ /**
+  * A growing UTF-8 buffer the direct search response is written into. Text is encoded once as it is
+@@ -17,17 +19,24 @@ import org.opensearch.core.common.bytes.BytesReference;
+ final class JsonOut {
+     private byte[] buf;
+     private int len;
++    private int start;
++    private int retained;
++    private ArrayList<BytesReference> parts;
+
+     JsonOut(int capacity) {
+         buf = new byte[Math.max(capacity, 64)];
+     }
+
+     int length() {
+-        return len;
++        return Math.addExact(len, retained);
+     }
+
+     /** The last byte written, as a char: the response is ASCII wherever this is asked. */
+     char last() {
++        if (start == len && parts != null) {
++            BytesReference part = parts.getLast();
++            return (char) part.get(part.length() - 1);
++        }
+         return (char) buf[len - 1];
+     }
+
+@@ -82,7 +91,28 @@ final class JsonOut {
+         return this;
+     }
+
++    /** A true result transfers the array to the response. The visitor must replace it before reuse. */
++    boolean retainSource(byte[] source, int size) {
++        if (size < 1024 || (parts != null && parts.size() >= 512)) {
++            return false;
++        }
++        if (parts == null) {
++            parts = new ArrayList<>();
++        }
++        retained = Math.addExact(retained, size);
++        parts.add(new BytesArray(buf, start, len - start));
++        parts.add(new BytesArray(source, 0, size));
++        start = len;
++        return true;
++    }
++
+     BytesReference toBytes() {
++        if (parts != null) {
++            Math.addExact(retained, len);
++            BytesReference[] result = parts.toArray(new BytesReference[parts.size() + 1]);
++            result[parts.size()] = new BytesArray(buf, start, len - start);
++            return CompositeBytesReference.of(result);
++        }
+         return new BytesArray(buf, 0, len);
+     }
+ }
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
+index 7fde8193..e920514f 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeStoredFieldsReader.java
+@@ -801,7 +801,7 @@ final class NativeStoredFieldsReader extends FilterDirectoryReader {
+             // reads that follow, so it is never left out.
+             boolean skipSource = !derived && skipsSource(visitor);
+             int rc = NativeSearch.document(h, ord, docID, skipSource ? NativeCall.SKIP_SOURCE : 0, bytes -> {
+-                // The replay copies the document onto the heap, and the response copies it again.
++                // Budget for the ordinary response copy even when the channel can retain the source.
+                 NativeMemory.chargeHeap(2 * bytes.byteSize());
+                 SourceLoader source = (fi, v) -> derivedSource(h, docID, fi, v, lucene);
+                 ValueLoader values = values(h, docID, lucene);
+@@ -1068,7 +1068,9 @@ final class NativeStoredFieldsReader extends FilterDirectoryReader {
+         }
+         int n = (int) blob.byteSize();
+         ReplayScratch scratch = REPLAY_SCRATCH.get();
+-        if (n <= SCRATCH_BYTES && scratch.busy == false) {
++        // Large sources go straight from the borrowed native view to their final heap array.
++        boolean sourceVisitor = visitor instanceof SourceNeed || keepsBytes(visitor);
++        if (n <= SCRATCH_BYTES && scratch.busy == false && (n < 1024 || !sourceVisitor)) {
+             // A small document is copied into the thread's buffer and read from the heap: reading it in place
+             // took a direct buffer per document and, for each binary value, a view of it and a few more objects.
+             scratch.busy = true;
+@@ -1156,7 +1158,14 @@ final class NativeStoredFieldsReader extends FilterDirectoryReader {
+                 }
+                 case BINARY -> {
+                     if (yes && fields != null) {
+-                        fields.binaryField(fi, new BytesRef(b.array(), b.arrayOffset() + b.position(), len));
++                        fields.ownedBinaryField(fi, new BytesRef(b.array(), b.arrayOffset() + b.position(), len));
++                    } else if (yes && len >= 1024 && "_source".equals(fi.name) && keepsBytes(visitor)) {
++                        if (len > b.remaining()) {
++                            throw new IOException("truncated stored source");
++                        }
++                        byte[] owned = new byte[len];
++                        b.get(b.position(), owned);
++                        ((FieldsVisitor) visitor).ownedBinaryField(fi, new BytesRef(owned));
+                     } else if (yes) {
+                         visitor.binaryField(fi, binary(b, b.position(), len));
+                     }

@@ -33,7 +33,9 @@
 package org.opensearch.common.xcontent;
 
 import org.opensearch.OpenSearchParseException;
+import org.opensearch.common.bytes.StoredSource;
 import org.opensearch.common.collect.Tuple;
+import org.opensearch.common.xcontent.json.JsonXContentGenerator;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.compress.Compressor;
@@ -448,6 +450,14 @@ public class XContentHelper {
      */
     @Deprecated
     public static void writeRawField(String field, BytesReference source, XContentBuilder builder, Params params) throws IOException {
+        if (source instanceof StoredSource
+            && builder.isPrettyPrint() == false
+            && source.length() > 0
+            && source.get(0) == '{'
+            && builder.generator() instanceof JsonXContentGenerator json
+            && json.tryWriteRawField(field, source, MediaTypeRegistry.JSON)) {
+            return;
+        }
         Compressor compressor = CompressorRegistry.compressor(source);
         if (compressor != null) {
             try (InputStream compressedStreamInput = compressor.threadLocalInputStream(source.streamInput())) {

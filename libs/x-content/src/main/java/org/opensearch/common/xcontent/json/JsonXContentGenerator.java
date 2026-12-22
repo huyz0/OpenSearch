@@ -34,6 +34,7 @@ package org.opensearch.common.xcontent.json;
 
 import org.opensearch.common.util.io.Streams;
 import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.xcontent.DeprecationHandler;
 import org.opensearch.core.xcontent.MediaType;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
@@ -438,6 +439,25 @@ public class JsonXContentGenerator implements XContentGenerator {
         } catch (final JacksonException ex) {
             JacksonExceptionTranslator.translateToIOExceptionOrRethrow(ex);
         }
+    }
+
+    /** A response that can retain a stable source slice until the channel finishes sending it. */
+    public interface RawFieldOutput {
+        boolean canAppend(int length);
+
+        void appendRaw(BytesReference value) throws IOException;
+    }
+
+    /** Keep the normal raw-write eligibility checks, separator and Jackson context transitions. */
+    public boolean tryWriteRawField(String name, BytesReference value, MediaType type) throws IOException {
+        if (os instanceof RawFieldOutput target && mayWriteRawData(type) && target.canAppend(value.length())) {
+            writeStartRaw(name);
+            flush();
+            target.appendRaw(value);
+            writeEndRaw();
+            return true;
+        }
+        return false;
     }
 
     private void writeStartRaw(String name) throws IOException {

@@ -34,6 +34,7 @@ package org.opensearch.index.fieldvisitor;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.StoredFieldVisitor;
 import org.apache.lucene.util.BytesRef;
+import org.opensearch.common.bytes.StoredSource;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -139,6 +140,15 @@ public class FieldsVisitor extends StoredFieldVisitor {
     @Override
     public void binaryField(FieldInfo fieldInfo, byte[] value) {
         binaryField(fieldInfo, new BytesRef(value));
+    }
+
+    /** The caller must never modify or recycle the heap array after this call. */
+    public void ownedBinaryField(FieldInfo fieldInfo, BytesRef value) {
+        if (sourceFieldName.equals(fieldInfo.name) && value.length >= 1024) {
+            source = new StoredSource(value);
+        } else {
+            binaryField(fieldInfo, value);
+        }
     }
 
     public void binaryField(FieldInfo fieldInfo, BytesRef value) {
