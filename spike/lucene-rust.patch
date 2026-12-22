@@ -1,0 +1,31 @@
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/NativeIngest.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/NativeIngest.java
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/NativeIngest.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/NativeIngest.java
+@@ -327,7 +327,9 @@
+         }
+         BytesRef src = source.source().toBytesRef();
+-        BytesRef encoded = Uid.encodeId(source.id());
+-        byte[] idBytes = java.util.Arrays.copyOfRange(encoded.bytes, encoded.offset, encoded.offset + encoded.length);
++        BytesRef encoded = source.uid().bytes();
++        byte[] idBytes = encoded.offset == 0 && encoded.length == encoded.bytes.length
++            ? encoded.bytes
++            : java.util.Arrays.copyOfRange(encoded.bytes, encoded.offset, encoded.offset + encoded.length);
+         long[] out = PREPARED.get();
+         if (NativeWriter.ingestPrepare(c.plan, src.bytes, src.offset, src.length, idBytes, out) != NativeBridge.OK || out[0] == 0) {
+             REFUSED.incrementAndGet();
+diff --git a/crates/lucene-ffi/src/engine_writer.rs b/crates/lucene-ffi/src/engine_writer.rs
+--- a/crates/lucene-ffi/src/engine_writer.rs
++++ b/crates/lucene-ffi/src/engine_writer.rs
+@@ -358,7 +358,11 @@
+             return Err(FfiStatus::InvalidHandle);
+         };
+         let plan = lucene_engine::ingest::plan(plan).ok_or(FfiStatus::InvalidHandle)?;
+-        let id = prepared.id().to_vec();
++        let id = if kind == 0 {
++            Vec::new()
++        } else {
++            prepared.id().to_vec()
++        };
+         let docs = prepared.finish(&plan, seq_no, primary_term, version);
+         crate::purge::writing();
+         let op = if kind == 0 {

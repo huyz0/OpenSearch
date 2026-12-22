@@ -32,7 +32,9 @@
 
 package org.opensearch.index.mapper;
 
+import org.apache.lucene.index.Term;
 import org.opensearch.common.Nullable;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -54,6 +56,8 @@ public class SourceToParse {
     private final String index;
 
     private final String id;
+
+    private volatile Term uid;
 
     private final @Nullable String routing;
 
@@ -89,6 +93,20 @@ public class SourceToParse {
 
     public BytesReference source() {
         return this.source;
+    }
+
+    /**
+     * Returns the engine term so a parser can borrow its encoded ID for a synchronous native call.
+     * Treat the term and its bytes as immutable. Encoding is lazy because some parse paths never need a UID.
+     */
+    @ExperimentalApi
+    public Term uid() {
+        Term term = uid;
+        if (term == null) {
+            term = new Term(IdFieldMapper.NAME, Uid.encodeId(id));
+            uid = term;
+        }
+        return term;
     }
 
     public String index() {

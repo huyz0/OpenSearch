@@ -1446,7 +1446,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         if (docMapper.getMapping() != null) {
             doc.addDynamicMappingsUpdate(docMapper.getMapping());
         }
-        Term uid = new Term(IdFieldMapper.NAME, Uid.encodeId(doc.id()));
+        Term uid = source.id().equals(doc.id()) ? source.uid() : new Term(IdFieldMapper.NAME, Uid.encodeId(doc.id()));
         return new Engine.Index(
             uid,
             doc,
