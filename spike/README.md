@@ -1,7 +1,7 @@
 # Lucene Rust ingest copy spike
 
 Base OpenSearch 3.9.0 at 4ee42a94e87f66fbf1e62a9871b1b87f91e02472. The companion patch targets
-[huyz0/lucene-rust at 92242ec6c](https://github.com/huyz0/lucene-rust/tree/92242ec6cf53c4509873f6dba389fa5b9530c33c).
+[huyz0/lucene-rust at 1e6c9a79e](https://github.com/huyz0/lucene-rust/tree/1e6c9a79e6afee696fcbe01c1e4f87198262f6ea).
 Apply it in that checkout with `git apply /path/to/OpenSearch/spike/lucene-rust.patch`
 and build the plugin against the modified server. The patched plugin requires the
 new server API. The composite optimization works independently on the server.
@@ -67,4 +67,36 @@ javac -proc:none -cp "$OS_HOME/lib/*" -d build/spike \
   spike/CompositeAllocation.java
 java -ea -cp "$OS_HOME/lib/*:build/spike" CompositeAllocation
 java -ea -cp "build/spike:$OS_HOME/lib/*" CompositeAllocation
+```
+
+## CPU and allocation profile
+
+Three fresh JVMs per variant ran in stock, spike, spike, stock, stock, spike
+order. Each case has four warmup rounds followed by seven measured rounds
+per JVM. Medians across 21 observations on WSL with the bundled JDK follow.
+Inputs alternate numeric, base64 and UTF-8 IDs. A split input has two equal
+parts and the contiguous case uses an offset into a single array.
+
+| Source | Stock CPU ns/op | Spike CPU ns/op | Stock bytes/op | Spike bytes/op |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB contiguous | 44 | 33 | 255 | 175 |
+| 1 KiB split | 186 | 112 | 2,584 | 1,408 |
+| 64 KiB contiguous | 50 | 38 | 279 | 247 |
+| 64 KiB split | 10,023 | 4,944 | 139,671 | 65,919 |
+
+IngestProfile exercises construction of SourceToParse, source and ID staging
+and creation or reuse of the engine term. Volatile sinks keep the results
+observable. The two contiguous cases do the same amount of work and the
+small variations reflect JVM optimization and measurement noise. Thread CPU
+excludes GC worker time. This loop does not enter Rust or measure throughput,
+tail latency, upcall frequency or the cost of native parsing.
+
+```sh
+javac -proc:none -cp "build/spike:$OS_HOME/lib/*" -d build/spike \
+  server/src/main/java/org/opensearch/index/mapper/SourceToParse.java spike/IngestProfile.java
+for mode in stock spike spike stock stock spike; do
+  cp="$OS_HOME/lib/*:build/spike"
+  if [ "$mode" = spike ]; then cp="build/spike:$OS_HOME/lib/*"; fi
+  java -Xms512m -Xmx512m -XX:ActiveProcessorCount=4 -cp "$cp" IngestProfile "$mode"
+done
 ```
