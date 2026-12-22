@@ -50,6 +50,7 @@ import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 /**
  * Holds a reference to a point in time {@link Engine.Searcher} that will be used to construct {@link SearchContext}.
@@ -73,6 +74,20 @@ public class ReaderContext implements Releasable {
     private final AtomicLong lastAccessTime;
     // For reference why we use RefCounted here see https://github.com/elastic/elasticsearch/pull/20095.
     private final AbstractRefCounted refCounted;
+
+    // Only used by single-session local queries. The reader owns the suspended context
+    // until one validated fetch takes it or the reader's last reference is released.
+    private static final AtomicReferenceFieldUpdater<ReaderContext, SearchContext> LOCAL_FETCH =
+        AtomicReferenceFieldUpdater.newUpdater(ReaderContext.class, SearchContext.class, "localFetch");
+    private volatile SearchContext localFetch;
+
+    public boolean retainLocalFetch(SearchContext context) {
+        return singleSession && context.readerContext() == this && LOCAL_FETCH.compareAndSet(this, null, context);
+    }
+
+    public SearchContext takeLocalFetch() {
+        return LOCAL_FETCH.getAndSet(this, null);
+    }
 
     private final List<Releasable> onCloses = new CopyOnWriteArrayList<>();
 
@@ -131,7 +146,7 @@ public class ReaderContext implements Releasable {
     }
 
     void doClose() {
-        Releasables.close(Releasables.wrap(onCloses), searcherSupplier);
+        Releasables.close(localFetch == null ? null : takeLocalFetch(), Releasables.wrap(onCloses), searcherSupplier);
     }
 
     public void addOnClose(Releasable releasable) {

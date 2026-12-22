@@ -157,7 +157,7 @@ final class DefaultSearchContext extends SearchContext {
     private static final Logger logger = LogManager.getLogger(DefaultSearchContext.class);
 
     private final ReaderContext readerContext;
-    private final Engine.Searcher engineSearcher;
+    private Engine.Searcher engineSearcher;
     private final ShardSearchRequest request;
     private final SearchShardTarget shardTarget;
     private final LongSupplier relativeTimeSupplier;
@@ -167,9 +167,9 @@ final class DefaultSearchContext extends SearchContext {
     private final IndexShard indexShard;
     private final ClusterService clusterService;
     private final IndexService indexService;
-    private final ContextIndexSearcher searcher;
+    private ContextIndexSearcher searcher;
     private final DfsSearchResult dfsResult;
-    private final QuerySearchResult queryResult;
+    private QuerySearchResult queryResult;
     private final FetchSearchResult fetchResult;
     private final float queryBoost;
     private final boolean lowLevelCancellation;
@@ -226,16 +226,17 @@ final class DefaultSearchContext extends SearchContext {
         return query instanceof MatchAllDocsQuery;
     }
 
-    void rememberFetchQuery() throws IOException {
+    boolean rememberFetchQuery() throws IOException {
         if (originalQuery == null || originalQuery.namedFilters().isEmpty() == false || mapperService().hasNested()
             || aliasFilter != null || request.getAliasFilter().getQueryBuilder() != null
             || readerIndependent(originalQuery.query()) == false || readerIndependent(query) == false) {
-            return;
+            return false;
         }
         request.rememberFetchQuery(new ShardSearchRequest.FetchQuery(
             readerContext.id(), task.getParentTaskId(), indexService.getIndexSettings().getIndexMetadata().getMappingVersion(),
             request.cacheKey(), new ParsedQuery(originalQuery.query()), query
         ));
+        return true;
     }
 
     void useFetchQuery(ShardSearchRequest.FetchQuery prepared) {
@@ -261,7 +262,7 @@ final class DefaultSearchContext extends SearchContext {
     private BucketCollectorProcessor bucketCollectorProcessor = NO_OP_BUCKET_COLLECTOR_PROCESSOR;
     private final Map<String, SearchExtBuilder> searchExtBuilders = new HashMap<>();
     private final Map<Class<?>, CollectorManager<? extends Collector, ReduceableSearchResult>> queryCollectorManagers = new HashMap<>();
-    private final QueryShardContext queryShardContext;
+    private QueryShardContext queryShardContext;
     private final FetchPhase fetchPhase;
     private final Function<SearchSourceBuilder, InternalAggregation.ReduceContextBuilder> requestToAggReduceContextBuilder;
     private final String concurrentSearchMode;
@@ -278,6 +279,46 @@ final class DefaultSearchContext extends SearchContext {
     private boolean isStreamSearch;
     private StreamSearchChannelListener listener;
     private final SetOnce<FlushMode> cachedFlushMode = new SetOnce<>();
+
+    private void bindSearcher(Executor executor, boolean validate) throws IOException {
+        this.searcher = new ContextIndexSearcher(
+            engineSearcher.getIndexReader(),
+            engineSearcher.getSimilarity(),
+            engineSearcher.getQueryCache(),
+            engineSearcher.getQueryCachingPolicy(),
+            lowLevelCancellation,
+            concurrentSearchMode.equals(CONCURRENT_SEGMENT_SEARCH_MODE_AUTO)
+                || concurrentSearchMode.equals(CONCURRENT_SEGMENT_SEARCH_MODE_ALL) ? executor : null,
+            this
+        );
+        queryShardContext = indexService.newQueryShardContext(
+            request.shardId().id(),
+            this.searcher,
+            request::nowInMillis,
+            shardTarget.getClusterAlias(),
+            validate,
+            evaluateKeywordIndexOrDocValuesEnabled()
+        );
+    }
+
+    // Never use the query action's security wrapper, field lookup or cancellation callbacks
+    // for a fetch action. Rebind after the normal transport and reader validation.
+    void resumeLocalFetch(SearchShardTask fetchTask, Executor executor, ShardSearchRequest.FetchQuery prepared) throws IOException {
+        Engine.Searcher previous = engineSearcher;
+        ContextIndexSearcher previousSearcher = searcher;
+        engineSearcher = readerContext.acquireSearcher("search");
+        searcher = null;
+        try {
+            Releasables.close(previous, previousSearcher);
+        } finally {
+            queryShardContext = null;
+        }
+        task = fetchTask;
+        queryCollectorManagers.clear();
+        queryResult = new QuerySearchResult(readerContext.id(), shardTarget, request);
+        useFetchQuery(prepared);
+        bindSearcher(executor, false);
+    }
 
     DefaultSearchContext(
         ReaderContext readerContext,
@@ -311,29 +352,12 @@ final class DefaultSearchContext extends SearchContext {
         this.clusterService = clusterService;
         this.engineSearcher = readerContext.acquireSearcher("search");
         this.concurrentSearchMode = evaluateConcurrentSearchMode(executor);
-        this.searcher = new ContextIndexSearcher(
-            engineSearcher.getIndexReader(),
-            engineSearcher.getSimilarity(),
-            engineSearcher.getQueryCache(),
-            engineSearcher.getQueryCachingPolicy(),
-            lowLevelCancellation,
-            concurrentSearchMode.equals(CONCURRENT_SEGMENT_SEARCH_MODE_AUTO)
-                || concurrentSearchMode.equals(CONCURRENT_SEGMENT_SEARCH_MODE_ALL) ? executor : null,
-            this
-        );
+        this.lowLevelCancellation = lowLevelCancellation;
+        bindSearcher(executor, validate);
         this.relativeTimeSupplier = relativeTimeSupplier;
         this.timeout = timeout;
         this.minNodeVersion = minNodeVersion;
-        queryShardContext = indexService.newQueryShardContext(
-            request.shardId().id(),
-            this.searcher,
-            request::nowInMillis,
-            shardTarget.getClusterAlias(),
-            validate,
-            evaluateKeywordIndexOrDocValuesEnabled()
-        );
         queryBoost = request.indexBoost();
-        this.lowLevelCancellation = lowLevelCancellation;
         this.requestToAggReduceContextBuilder = requestToAggReduceContextBuilder;
 
         this.maxAggRewriteFilters = evaluateFilterRewriteSetting();

@@ -492,6 +492,13 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         200,
         Property.NodeScope
     );
+    /** Keep a single-use local context until reduction chooses the winning documents. */
+    public static final Setting<Boolean> LOCAL_EXACT_FETCH_RESUME = Setting.boolSetting(
+        "search.local_exact_fetch.resume",
+        false,
+        Property.NodeScope
+    );
+    private final boolean resumeLocalFetch;
     private final int localExactFetchMaxDocs;
     private final int localQueryFetchMaxDocs;
     private final ThreadPool threadPool;
@@ -564,6 +571,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         WorkloadGroupService workloadGroupService
     ) {
         Settings settings = clusterService.getSettings();
+        this.resumeLocalFetch = LOCAL_EXACT_FETCH_RESUME.get(settings);
         this.localExactFetchMaxDocs = LOCAL_EXACT_FETCH_MAX_DOCS.get(settings);
         this.localQueryFetchMaxDocs = LOCAL_QUERY_FETCH_MAX_DOCS.get(settings);
         this.threadPool = threadPool;
@@ -913,53 +921,60 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         Executor queryExecutor
     ) throws Exception {
         final ReaderContext readerContext = createOrGetReaderContext(request, keepStatesInContext);
-        try (
-            Releasable ignored = readerContext.markAsUsed(getKeepAlive(request));
-            SearchContext context = createContext(readerContext, request, task, true, isStreamSearch)
-        ) {
-            if (isStreamSearch) {
-                assert listener instanceof StreamSearchChannelListener : "Stream search expects StreamSearchChannelListener";
-                context.setStreamChannelListener((StreamSearchChannelListener<SearchPhaseResult, ShardSearchRequest>) listener);
-            }
-            final long afterQueryTime;
-            try (SearchOperationListenerExecutor executor = new SearchOperationListenerExecutor(context)) {
-                loadOrExecuteQueryPhase(request, context);
-                if (context.queryResult().hasSearchContext() == false && readerContext.singleSession()) {
-                    freeReaderContext(readerContext.id());
+        try (Releasable ignored = readerContext.markAsUsed(getKeepAlive(request))) {
+            SearchContext context = createContext(readerContext, request, task, true, isStreamSearch);
+            boolean retained = false;
+            try {
+                if (isStreamSearch) {
+                    assert listener instanceof StreamSearchChannelListener : "Stream search expects StreamSearchChannelListener";
+                    context.setStreamChannelListener((StreamSearchChannelListener<SearchPhaseResult, ShardSearchRequest>) listener);
                 }
-                afterQueryTime = executor.success();
-            }
-            boolean exact = localExactFetchMaxDocs > 0;
-            boolean eligible = (exact || localQueryFetchMaxDocs > 0)
-                && request.localFetchAllowed()
-                && "direct".equals(task.getType())
-                && isStreamSearch == false
-                && keepStatesInContext == false
-                && readerContext.singleSession()
-                && context.isCancelled() == false
-                && context.from() == 0
-                && canFetchLocally(request, context.size(), exact ? localExactFetchMaxDocs : localQueryFetchMaxDocs, exact);
-            if (request.numberOfShards() == 1 || (eligible && exact == false)) {
-                return executeFetchPhase(readerContext, context, afterQueryTime);
-            } else {
-                // Pass the rescoreDocIds to the queryResult to send them the coordinating node and receive them back in the fetch phase.
-                // We also pass the rescoreDocIds to the LegacyReaderContext in case the search state needs to stay in the data node.
-                final RescoreDocIds rescoreDocIds = context.rescoreDocIds();
-                context.queryResult().setRescoreDocIds(rescoreDocIds);
-                readerContext.setRescoreDocIds(rescoreDocIds);
-                if (eligible && exact && context.queryResult().hasSearchContext()) {
-                    // Only the reader created by this query can be relinquished, never a supplied ID.
-                    ShardSearchContextId ownedId = readerContext.id();
-                    context.queryResult().setLocalRelease(() -> freeReaderContext(ownedId));
-                    if (queryExecutor == threadPool.executor(Names.SEARCH)) {
-                        context.queryResult().recordLocalWorker(queryExecutor);
-                        if (allowDerivedField && task.getParentTaskId().isSet() && context.queryResult().searchTimedOut() == false
-                            && context instanceof DefaultSearchContext local) {
-                            local.rememberFetchQuery();
+                final long afterQueryTime;
+                try (SearchOperationListenerExecutor executor = new SearchOperationListenerExecutor(context)) {
+                    loadOrExecuteQueryPhase(request, context);
+                    if (context.queryResult().hasSearchContext() == false && readerContext.singleSession()) {
+                        freeReaderContext(readerContext.id());
+                    }
+                    afterQueryTime = executor.success();
+                }
+                boolean exact = localExactFetchMaxDocs > 0;
+                boolean eligible = (exact || localQueryFetchMaxDocs > 0)
+                    && request.localFetchAllowed()
+                    && "direct".equals(task.getType())
+                    && isStreamSearch == false
+                    && keepStatesInContext == false
+                    && readerContext.singleSession()
+                    && context.isCancelled() == false
+                    && context.from() == 0
+                    && canFetchLocally(request, context.size(), exact ? localExactFetchMaxDocs : localQueryFetchMaxDocs, exact);
+                if (request.numberOfShards() == 1 || (eligible && exact == false)) {
+                    return executeFetchPhase(readerContext, context, afterQueryTime);
+                } else {
+                    // Pass the rescoreDocIds to the queryResult to send them the coordinating node and receive them back in the fetch phase.
+                    // We also pass the rescoreDocIds to the LegacyReaderContext in case the search state needs to stay in the data node.
+                    final RescoreDocIds rescoreDocIds = context.rescoreDocIds();
+                    context.queryResult().setRescoreDocIds(rescoreDocIds);
+                    readerContext.setRescoreDocIds(rescoreDocIds);
+                    if (eligible && exact && context.queryResult().hasSearchContext()) {
+                        // Only the reader created by this query can be relinquished, never a supplied ID.
+                        ShardSearchContextId ownedId = readerContext.id();
+                        context.queryResult().setLocalRelease(() -> freeReaderContext(ownedId));
+                        if (queryExecutor == threadPool.executor(Names.SEARCH)) {
+                            context.queryResult().recordLocalWorker(queryExecutor);
+                            if (allowDerivedField && task.getParentTaskId().isSet() && context.queryResult().searchTimedOut() == false
+                                && context instanceof DefaultSearchContext local) {
+                                if (local.rememberFetchQuery() && resumeLocalFetch && local.isSearchTimedOut() == false) {
+                                    retained = readerContext.retainLocalFetch(local);
+                                }
+                            }
                         }
                     }
+                    return context.queryResult();
                 }
-                return context.queryResult();
+            } finally {
+                if (retained == false) {
+                    context.close();
+                }
             }
         } catch (Exception e) {
             // execution exception can happen while loading the cache, strip it
@@ -1194,7 +1209,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             fetchExecutor = pool::runOnCurrentWorker;
         }
         runAsync(fetchExecutor, () -> {
-            try (SearchContext searchContext = createContext(readerContext, shardSearchRequest, task, false)) {
+            try (SearchContext searchContext = createLocalFetchContext(readerContext, shardSearchRequest, task, request)) {
                 if (request.lastEmittedDoc() != null) {
                     searchContext.scrollContext().lastEmittedDoc = request.lastEmittedDoc();
                 }
@@ -1226,6 +1241,44 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
+    }
+
+    private SearchContext createLocalFetchContext(
+        ReaderContext reader,
+        ShardSearchRequest shardRequest,
+        SearchShardTask task,
+        ShardFetchRequest fetch
+    ) throws IOException {
+        if (resumeLocalFetch && localExactFetchMaxDocs > 0 && reader.singleSession() && allowDerivedField
+            && shardRequest.localFetchAllowed() && "direct".equals(task.getType()) && task.isCancelled() == false
+            && fetch.docIdsSize() > 0 && fetch.docIdsSize() <= localExactFetchMaxDocs
+            && fetch.lastEmittedDoc() == null && fetch.getAggregatedDfs() == null) {
+            SearchContext saved = reader.takeLocalFetch();
+            if (saved != null) {
+                boolean resumed = false;
+                try {
+                    if (saved instanceof DefaultSearchContext local && local.request() == shardRequest && local.isCancelled() == false
+                        && local.lowLevelCancellation() == lowLevelCancellation && fetch.docIdsSize() <= local.size()) {
+                        ShardSearchRequest.FetchQuery prepared = shardRequest.takeFetchQuery(
+                            reader.id(),
+                            task.getParentTaskId(),
+                            reader.indexService().getIndexSettings().getIndexMetadata().getMappingVersion()
+                        );
+                        if (prepared != null && task.isCancelled() == false) {
+                            local.resumeLocalFetch(task, indexSearcherExecutor, prepared);
+                            queryPhase.preProcess(local);
+                            resumed = true;
+                            return local;
+                        }
+                    }
+                } finally {
+                    if (resumed == false) {
+                        saved.close();
+                    }
+                }
+            }
+        }
+        return createContext(reader, shardRequest, task, false);
     }
 
     private ReaderContext getReaderContext(ShardSearchContextId id) {

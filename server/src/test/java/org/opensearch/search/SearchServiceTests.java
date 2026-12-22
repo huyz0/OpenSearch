@@ -538,6 +538,66 @@ public class SearchServiceTests extends OpenSearchSingleNodeTestCase {
         assertFalse(SearchService.canFetchLocally(request, 10, 30));
     }
 
+    public void testLocalFetchOwnershipAndRebinding() throws IOException {
+        createIndex("index");
+        SearchService service = getInstanceFromNode(SearchService.class);
+        IndexService index = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("index"));
+        IndexShard shard = index.getShard(0);
+        TaskId parent = new TaskId("node", 11);
+        SearchShardTask query = new SearchShardTask(12, "direct", "query", "", parent, Map.of());
+        SearchShardTask fetch = new SearchShardTask(13, "direct", "fetch", "", parent, Map.of());
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            shard.shardId(),
+            3,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            Strings.EMPTY_ARRAY
+        );
+        for (boolean winner : new boolean[] { false, true }) {
+            AtomicInteger releases = new AtomicInteger();
+            try (
+                ReaderContext reader = new ReaderContext(
+                    new ShardSearchContextId(UUIDs.randomBase64UUID(), randomNonNegativeLong()),
+                    index,
+                    shard,
+                    shard.acquireSearcherSupplier(),
+                    1000L,
+                    true
+                );
+                ReaderContext other = createReaderContext(index, shard)
+            ) {
+                DefaultSearchContext context = (DefaultSearchContext) service.createContext(reader, request, query, true);
+                context.addReleasable(releases::incrementAndGet);
+                assertFalse(other.retainLocalFetch(context));
+                assertTrue(reader.retainLocalFetch(context));
+                assertFalse(reader.retainLocalFetch(context));
+                assertEquals(0, releases.get());
+                if (winner) {
+                    try (SearchContext claimed = reader.takeLocalFetch()) {
+                        assertSame(context, claimed);
+                        assertNull(reader.takeLocalFetch());
+                        var oldSearcher = context.searcher();
+                        var oldLookup = context.getQueryShardContext();
+                        var oldResult = context.queryResult();
+                        assertTrue(context.rememberFetchQuery());
+                        long mapping = index.getIndexSettings().getIndexMetadata().getMappingVersion();
+                        context.resumeLocalFetch(fetch, null, request.takeFetchQuery(reader.id(), parent, mapping));
+                        assertSame(fetch, context.getTask());
+                        assertNotSame(oldSearcher, context.searcher());
+                        assertNotSame(oldLookup, context.getQueryShardContext());
+                        assertNotSame(oldResult, context.queryResult());
+                    }
+                    assertEquals(1, releases.get());
+                }
+            }
+            assertEquals(1, releases.get());
+        }
+    }
+
     public void testTimeout() throws IOException {
         createIndex("index");
         final SearchService service = getInstanceFromNode(SearchService.class);

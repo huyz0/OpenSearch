@@ -455,6 +455,7 @@ public final class ClusterSettings extends AbstractScopedSettings {
                 SearchService.DEFAULT_SEARCH_TIMEOUT_SETTING,
                 SearchService.LOCAL_QUERY_FETCH_MAX_DOCS,
                 SearchService.LOCAL_EXACT_FETCH_MAX_DOCS,
+                SearchService.LOCAL_EXACT_FETCH_RESUME,
                 SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS,
                 SearchPipelineService.ENABLED_SYSTEM_GENERATED_FACTORIES_SETTING,
                 TransportSearchAction.SHARD_COUNT_LIMIT_SETTING,
