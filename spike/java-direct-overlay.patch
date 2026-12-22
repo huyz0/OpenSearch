@@ -1,0 +1,210 @@
+diff --git a/crates/lucene-ffi/src/jvm_fetch.rs b/crates/lucene-ffi/src/jvm_fetch.rs
+index 0a29fb51..28bb3342 100644
+--- a/crates/lucene-ffi/src/jvm_fetch.rs
++++ b/crates/lucene-ffi/src/jvm_fetch.rs
+@@ -88,6 +88,69 @@ pub(crate) fn prefetch_documents(h: u64, segment: i32, docs: &[i32]) -> Result<(
+     )
+ }
+
++use std::mem::MaybeUninit;
++// Keep counting after overflow. Only frames that fit become visible
++// to the caller, so no partially written field can escape.
++struct Sink<'a> {
++    bytes: &'a mut [MaybeUninit<u8>],
++    used: usize,
++}
++impl lucene_engine::fetch::Output for Sink<'_> {
++    fn extend_from_slice(&mut self, src: &[u8]) {
++        let end = self.used.saturating_add(src.len());
++        if let Some(dst) = self.bytes.get_mut(self.used..end) {
++            dst.write_copy_of_slice(src);
++        }
++        self.used = end;
++    }
++    fn patch(&mut self, n: i32) {
++        if let Some(dst) = self.bytes.get_mut(..4) {
++            dst.write_copy_of_slice(&n.to_le_bytes());
++        }
++    }
++}
++
++/// Encode directly into caller-owned, possibly uninitialized direct memory.
++/// On overflow the caller must ignore the partial output. The required size is reported.
++///
++/// # Safety
++/// `out` must be writable for `cap` bytes, disjoint from the writable length slot.
++/// Neither pointer is retained, including on failure.
++#[no_mangle]
++pub unsafe extern "C" fn ffi_jvm_reader_document_into(
++    handle: u64,
++    segment: i32,
++    doc: i32,
++    out: *mut u8,
++    cap: usize,
++    out_len: *mut usize,
++) -> i32 {
++    crate::error::guard(|| {
++        if out.is_null() || out_len.is_null() {
++            return Err(FfiStatus::NullPointer);
++        }
++        if cap > isize::MAX as usize {
++            return Err(FfiStatus::InvalidArgument);
++        }
++        let reader = handle!(handle, "ffi_jvm_reader_document_into")?;
++        // SAFETY: exclusive, non-null output region guaranteed by the caller.
++        let bytes = unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<u8>>(), cap) };
++        let sink = lucene_engine::fetch::encode_document(
++            &reader,
++            segment,
++            doc,
++            0,
++            Sink { bytes, used: 0 },
++        )?;
++        // SAFETY: the separate length slot is writable by contract.
++        unsafe { *out_len = sink.used };
++        if sink.used > cap {
++            return Err(FfiStatus::BufferTooSmall);
++        }
++        Ok(())
++    })
++}
++
+ /// [`document_blob`] into `out` (`cap` bytes, null when 0), its length into
+ /// `out_len` either way -- a too-small `out` is
+ /// [`FfiStatus::BufferTooSmall`], so a caller can size a second call.
+@@ -199,27 +262,6 @@ pub unsafe extern "C" fn ffi_jvm_reader_documents(
+         // SAFETY: caller supplies count readable i32s and cap disjoint writable
+         // bytes. Initialise the output through raw writes only, never read it.
+         let docs = unsafe { std::slice::from_raw_parts(docs, count) };
+-        use std::mem::MaybeUninit;
+-        // Keep counting after overflow. Only frames that fit become visible
+-        // to the caller, so no partially written field can escape.
+-        struct Sink<'a> {
+-            bytes: &'a mut [MaybeUninit<u8>],
+-            used: usize,
+-        }
+-        impl lucene_engine::fetch::Output for Sink<'_> {
+-            fn extend_from_slice(&mut self, src: &[u8]) {
+-                let end = self.used.saturating_add(src.len());
+-                if let Some(dst) = self.bytes.get_mut(self.used..end) {
+-                    dst.write_copy_of_slice(src);
+-                }
+-                self.used = end;
+-            }
+-            fn patch(&mut self, n: i32) {
+-                if let Some(dst) = self.bytes.get_mut(..4) {
+-                    dst.write_copy_of_slice(&n.to_le_bytes());
+-                }
+-            }
+-        }
+         // SAFETY: existing caller contract guarantees cap exclusive bytes, with no
+         // overlap with docs. The output can be uninitialised until each frame commits.
+         let dst = unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<u8>>(), cap) };
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeSearch.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeSearch.java
+index 82722ca3..a0d015c0 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeSearch.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/NativeSearch.java
+@@ -189,6 +189,8 @@ public final class NativeSearch {
+                 JAVA_LONG
+             )
+         );
++        static final MethodHandle INTO = bind("ffi_jvm_reader_document_into",
++            FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, ADDRESS, JAVA_LONG, ADDRESS));
+         static final MethodHandle DOCUMENT = bind(
+             "ffi_jvm_reader_document_alloc",
+             FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, ADDRESS, ADDRESS)
+@@ -985,6 +987,10 @@ public final class NativeSearch {
+     }
+
+     static int document(long handle, int segment, int doc, int flags, SourceLease lease, Borrowed use) throws IOException {
++        if (lease != null && flags == 0) {
++            int rc = lease.encode(H.INTO, handle, segment, doc, use);
++            if (rc != -1) return rc;
++        }
+         return lendOwned(H.DOCUMENT, handle, segment, doc, flags, lease, use);
+     }
+
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
+index d6ebbbf9..4ed8e45d 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/RestStatsAction.java
+@@ -60,6 +60,9 @@ public final class RestStatsAction extends BaseRestHandler {
+         b.field("opensearch_collector_queries", stats.collectorCount());
+         b.field("live_queries", stats.liveCount());
+         b.field("direct_searches", stats.directCount());
++        b.field("java_source_encoded", SourceLease.ENCODED.get());
++        b.field("java_source_retries", SourceLease.RETRIES.get());
++        b.field("java_source_oversize", SourceLease.OVERSIZE.get());
+         b.field("native_source_live", SourceLease.LIVE.get());
+         b.field("native_source_peak", SourceLease.PEAK.get());
+         b.field("native_source_bytes", SourceLease.SENT.get());
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java
+index 193876ae..5a888fae 100644
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/SourceLease.java
+@@ -26,6 +26,57 @@ final class SourceLease implements AutoCloseable {
+     private Arena arena;
+     private final ArrayList<ByteBuffer> sources = new ArrayList<>();
+     private final ArrayList<Integer> offsets = new ArrayList<>();
++    // JVM-owned pages stay attached to one response until both HTTP and Netty have released it.
++    static final AtomicLong ENCODED = new AtomicLong();
++    static final AtomicLong RETRIES = new AtomicLong();
++    static final AtomicLong OVERSIZE = new AtomicLong();
++    private static final int PAGE = 260 * 1024;
++    private static final java.util.concurrent.ArrayBlockingQueue<ByteBuffer> POOL =
++        new java.util.concurrent.ArrayBlockingQueue<>(64);
++    private final ArrayList<ByteBuffer> pages = new ArrayList<>();
++    private MemorySegment tail;
++    private long previousSize;
++
++    @SuppressWarnings("restricted")
++    private boolean newPage() {
++        if (!reserve(PAGE)) return false;
++        if (arena == null) arena = Arena.ofShared();
++        ByteBuffer page = POOL.poll();
++        if (page == null) page = ByteBuffer.allocateDirect(PAGE);
++        pages.add(page);
++        // This scoped alias cannot outlive the request. The pages list roots the original allocation.
++        tail = MemorySegment.ofBuffer(page).reinterpret(arena, null);
++        return true;
++    }
++
++    int encode(java.lang.invoke.MethodHandle fn, long handle, int segment, int doc, NativeBridge.Borrowed use) throws IOException {
++        if ((tail == null || tail.byteSize() < Math.max(4, previousSize)) && !newPage()) return -1;
++        long n;
++        try (NativeCall.Scratch scratch = NativeCall.Scratch.open()) {
++            MemorySegment length = scratch.alloc(Long.BYTES);
++            for (;;) {
++                int status = (int) fn.invokeExact(handle, segment, doc, tail, tail.byteSize(), length);
++                if (status != NativeBridge.OK && status != NativeBridge.BUFFER_TOO_SMALL) return status;
++                n = length.get(java.lang.foreign.ValueLayout.JAVA_LONG_UNALIGNED, 0);
++                if (status == NativeBridge.OK) break;
++                if (n > PAGE || tail.byteSize() == PAGE || !newPage()) {
++                    OVERSIZE.incrementAndGet();
++                    return -1;
++                }
++                RETRIES.incrementAndGet();
++            }
++        } catch (Throwable t) {
++            throw NativeCall.rethrow(t);
++        }
++        if (n < 4 || n > tail.byteSize()) throw new IOException("invalid direct document length");
++        MemorySegment frame = tail.asSlice(0, n);
++        previousSize = n;
++        tail = tail.asSlice(n);
++        ENCODED.incrementAndGet();
++        use.read(frame);
++        return NativeBridge.OK;
++    }
++
+     private long bytes;
+     private boolean transferred;
+
+@@ -152,6 +203,7 @@ final class SourceLease implements AutoCloseable {
+         if (refs.decrementAndGet() == 0) {
+             try {
+                 if (arena != null) arena.close();
++                for (ByteBuffer page : pages) POOL.offer(page);
+             } finally {
+                 LIVE.addAndGet(-bytes);
+             }
