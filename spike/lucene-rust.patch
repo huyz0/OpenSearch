@@ -29,3 +29,15 @@ diff --git a/crates/lucene-ffi/src/engine_writer.rs b/crates/lucene-ffi/src/engi
          let docs = prepared.finish(&plan, seq_no, primary_term, version);
          crate::purge::writing();
          let op = if kind == 0 {
+diff --git a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/SourceParsing.java b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/SourceParsing.java
+--- a/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/SourceParsing.java
++++ b/opensearch-plugin/src/main/java/org/lucenerust/opensearch/engine/SourceParsing.java
+@@ -70,7 +70,7 @@
+             return null;
+         }
+         return new Engine.Index(
+-            new Term(IdFieldMapper.NAME, Uid.encodeId(doc.id())),
++            source.id().equals(doc.id()) ? source.uid() : new Term(IdFieldMapper.NAME, Uid.encodeId(doc.id())),
+             doc,
+             seqNo,
+             primaryTerm,

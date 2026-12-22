@@ -16,6 +16,9 @@ import org.opensearch.core.common.bytes.CompositeBytesReference;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+
 public class SourceToParseCopyTests extends OpenSearchTestCase {
     public void testBorrowSourceAndUid() {
         byte[] backing = { 0, '{', '}', 0 };
@@ -30,6 +33,29 @@ public class SourceToParseCopyTests extends OpenSearchTestCase {
             assertEquals(Uid.encodeId(id), uid.bytes());
             assertSame(uid, source.uid());
         }
+    }
+
+    public void testConcurrentUidReaders() throws Exception {
+        SourceToParse source = new SourceToParse("test", "doc-\u2603", new BytesArray("{}"), MediaTypeRegistry.JSON);
+        Term expected = new Term(IdFieldMapper.NAME, Uid.encodeId(source.id()));
+        CountDownLatch start = new CountDownLatch(1);
+        FutureTask<Term> reader = new FutureTask<>(() -> {
+            start.await();
+            Term term = source.uid();
+            assertEquals(expected, term);
+            return term;
+        });
+        Thread thread = new Thread(reader);
+        thread.start();
+        try {
+            start.countDown();
+            assertEquals(expected, source.uid());
+            assertEquals(expected, reader.get());
+        } finally {
+            thread.join();
+        }
+        // Racing initializations may create distinct, equivalent terms. Subsequent calls reuse the cached term.
+        assertSame(source.uid(), source.uid());
     }
 
     public void testCompositeSourceIsCompactAndIndependent() {

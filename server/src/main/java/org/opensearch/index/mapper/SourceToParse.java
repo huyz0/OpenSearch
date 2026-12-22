@@ -41,6 +41,8 @@ import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.xcontent.MediaType;
 import org.opensearch.index.mapper.extrasource.ExtraFieldValues;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.Objects;
 
 /**
@@ -51,13 +53,24 @@ import java.util.Objects;
 @PublicApi(since = "1.0.0")
 public class SourceToParse {
 
+    private static final VarHandle UID;
+
+    static {
+        try {
+            UID = MethodHandles.lookup().findVarHandle(SourceToParse.class, "uid", Term.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     private final BytesReference source;
 
     private final String index;
 
     private final String id;
 
-    private volatile Term uid;
+    // Access only through UID. Racing parsers may compute equivalent terms, but must see fully initialized bytes.
+    private Term uid;
 
     private final @Nullable String routing;
 
@@ -101,10 +114,10 @@ public class SourceToParse {
      */
     @ExperimentalApi
     public Term uid() {
-        Term term = uid;
+        Term term = (Term) UID.getAcquire(this);
         if (term == null) {
             term = new Term(IdFieldMapper.NAME, Uid.encodeId(id));
-            uid = term;
+            UID.setRelease(this, term);
         }
         return term;
     }
