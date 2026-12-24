@@ -34,12 +34,16 @@ package org.opensearch.search.aggregations.bucket.histogram;
 
 import org.opensearch.common.Rounding;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.BigArrays;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.BucketOrder;
+import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.ParsedMultiBucketAggregation;
+import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.test.InternalMultiBucketAggregationTestCase;
 
+import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -213,5 +217,58 @@ public class InternalDateHistogramTests extends InternalMultiBucketAggregationTe
                 throw new AssertionError("Illegal randomisation branch");
         }
         return new InternalDateHistogram(name, buckets, order, minDocCount, offset, emptyBucketInfo, format, keyed, metadata);
+    }
+
+    /**
+     * The empty buckets the final reduce adds across time zone transitions are the keys a step-by-step walk of the
+     * rounding gives, with keys before, between and after the buckets that hold documents.
+     */
+    @SuppressWarnings("deprecation")
+    public void testEmptyBucketsAcrossTimeZoneTransitions() {
+        ZoneId zone = ZoneId.of(randomFrom("America/New_York", "Europe/London", "Australia/Lord_Howe", "America/St_Johns", "Asia/Kolkata"));
+        Rounding.DateTimeUnit unit = randomFrom(
+            Rounding.DateTimeUnit.HOUR_OF_DAY,
+            Rounding.DateTimeUnit.DAY_OF_MONTH,
+            Rounding.DateTimeUnit.WEEK_OF_WEEKYEAR,
+            Rounding.DateTimeUnit.MONTH_OF_YEAR
+        );
+        Rounding rounding = Rounding.builder(unit).timeZone(zone).build();
+        List<Long> walk = new ArrayList<>();
+        long key = rounding.round(1_704_067_200_000L + randomLongBetween(0, 365L * 86_400_000L));
+        for (int i = 0; i < 400; i++) {
+            walk.add(key);
+            key = rounding.nextRoundingValue(key);
+        }
+        int firstData = randomIntBetween(1, 100);
+        int lastData = randomIntBetween(firstData + 1, 300);
+        List<InternalDateHistogram.Bucket> buckets = new ArrayList<>();
+        for (int i : new int[] { firstData, (firstData + lastData) / 2, lastData }) {
+            if (buckets.isEmpty() || buckets.get(buckets.size() - 1).key != walk.get(i)) {
+                buckets.add(new InternalDateHistogram.Bucket(walk.get(i), 1, false, DocValueFormat.RAW, InternalAggregations.EMPTY));
+            }
+        }
+        LongBounds bounds = new LongBounds(walk.get(0), walk.get(walk.size() - 1));
+        InternalDateHistogram histogram = new InternalDateHistogram(
+            "histogram",
+            buckets,
+            BucketOrder.key(true),
+            0,
+            0,
+            new InternalDateHistogram.EmptyBucketInfo(rounding, InternalAggregations.EMPTY, bounds),
+            DocValueFormat.RAW,
+            false,
+            null
+        );
+        InternalAggregation.ReduceContext context = InternalAggregation.ReduceContext.forFinalReduction(
+            BigArrays.NON_RECYCLING_INSTANCE,
+            null,
+            b -> {},
+            PipelineAggregator.PipelineTree.EMPTY
+        );
+        List<Long> keys = new ArrayList<>();
+        for (InternalDateHistogram.Bucket bucket : ((InternalDateHistogram) histogram.reduce(List.of(histogram), context)).getBuckets()) {
+            keys.add(bucket.key);
+        }
+        assertEquals(walk, keys);
     }
 }

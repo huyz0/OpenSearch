@@ -57,6 +57,7 @@ import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongUnaryOperator;
 
 /**
  * Implementation of {@link Histogram}.
@@ -398,6 +399,23 @@ public final class InternalDateHistogram extends InternalMultiBucketAggregation<
         Bucket lastBucket = null;
         LongBounds bounds = emptyBucketInfo.bounds;
         ListIterator<Bucket> iter = list.listIterator();
+        // Prepare the rounding once for every key this method visits: Rounding#nextRoundingValue
+        // prepares it again on each call, which with a time zone looks up its transitions each time.
+        long minKey = list.isEmpty() ? Long.MAX_VALUE : list.get(0).key;
+        long maxKey = list.isEmpty() ? Long.MIN_VALUE : list.get(list.size() - 1).key;
+        if (bounds != null && bounds.getMin() != null) {
+            minKey = Math.min(minKey, bounds.getMin() + offset);
+        }
+        if (bounds != null && bounds.getMax() != null) {
+            maxKey = Math.max(maxKey, bounds.getMax() + offset);
+        }
+        if (minKey > maxKey) {
+            return;
+        }
+        // The range ends one step past the last key, so the step that ends each loop is inside it too.
+        final long lastStep = emptyBucketInfo.rounding.nextRoundingValue(maxKey - offset);
+        final Rounding.Prepared prepared = emptyBucketInfo.rounding.prepare(minKey - offset, Math.max(lastStep, maxKey - offset));
+        final LongUnaryOperator nextKey = key -> prepared.nextRoundingValue(key - offset) + offset;
 
         // first adding all the empty buckets *before* the actual data (based on th extended_bounds.min the user requested)
         InternalAggregations reducedEmptySubAggs = InternalAggregations.reduce(
@@ -412,7 +430,7 @@ public final class InternalDateHistogram extends InternalMultiBucketAggregation<
                     long max = bounds.getMax() + offset;
                     while (key <= max) {
                         iter.add(new InternalDateHistogram.Bucket(key, 0, keyed, format, reducedEmptySubAggs));
-                        key = nextKey(key).longValue();
+                        key = nextKey.applyAsLong(key);
                     }
                 }
             } else {
@@ -421,7 +439,7 @@ public final class InternalDateHistogram extends InternalMultiBucketAggregation<
                     if (key < firstBucket.key) {
                         while (key < firstBucket.key) {
                             iter.add(new InternalDateHistogram.Bucket(key, 0, keyed, format, reducedEmptySubAggs));
-                            key = nextKey(key).longValue();
+                            key = nextKey.applyAsLong(key);
                         }
                     }
                 }
@@ -433,10 +451,10 @@ public final class InternalDateHistogram extends InternalMultiBucketAggregation<
         while (iter.hasNext()) {
             Bucket nextBucket = list.get(iter.nextIndex());
             if (lastBucket != null) {
-                long key = nextKey(lastBucket.key).longValue();
+                long key = nextKey.applyAsLong(lastBucket.key);
                 while (key < nextBucket.key) {
                     iter.add(new InternalDateHistogram.Bucket(key, 0, keyed, format, reducedEmptySubAggs));
-                    key = nextKey(key).longValue();
+                    key = nextKey.applyAsLong(key);
                 }
                 assert key == nextBucket.key : "key: " + key + ", nextBucket.key: " + nextBucket.key;
             }
@@ -445,11 +463,11 @@ public final class InternalDateHistogram extends InternalMultiBucketAggregation<
 
         // finally, adding the empty buckets *after* the actual data (based on the extended_bounds.max requested by the user)
         if (bounds != null && lastBucket != null && bounds.getMax() != null && bounds.getMax() + offset > lastBucket.key) {
-            long key = nextKey(lastBucket.key).longValue();
+            long key = nextKey.applyAsLong(lastBucket.key);
             long max = bounds.getMax() + offset;
             while (key <= max) {
                 iter.add(new InternalDateHistogram.Bucket(key, 0, keyed, format, reducedEmptySubAggs));
-                key = nextKey(key).longValue();
+                key = nextKey.applyAsLong(key);
             }
         }
     }
